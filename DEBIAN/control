@@ -2,6 +2,7 @@ Package: dev.idroid.ext.appleauth
 Name: iDroid Apple Auth
 Version: 0.6.0
 Architecture: iphoneos-arm64
+Depends: ellekit (>= 1.2)
 Maintainer: weishu <twsxtd@gmail.com>
 Author: weishu
 Section: System
