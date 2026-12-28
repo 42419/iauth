@@ -14,22 +14,40 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "build_sileo_repo.py"
 
 
-def make_deb(directory, version, arch):
+def make_deb(directory, version, arch, *, package="dev.idroid.ext.appleauth", extra_fields="", compression="gz"):
     """A package with a control file only, joined by the script build.sh uses."""
     control = (
-        f"Package: dev.idroid.ext.appleauth\nVersion: {version}\nArchitecture: {arch}\n"
-        "Depends: ellekit (>= 1.2)\nDescription: test\n"
+        f"Package: {package}\nVersion: {version}\nArchitecture: {arch}\n"
+        f"{extra_fields}"
+        "Description: test\n"
     ).encode()
-    archive = directory / "tar.gz"
-    with tarfile.open(archive, "w:gz") as tar:
+    if not extra_fields and package == "dev.idroid.ext.appleauth":
+        control = (
+            f"Package: {package}\nVersion: {version}\nArchitecture: {arch}\n"
+            "Depends: ellekit (>= 1.2)\nDescription: test\n"
+        ).encode()
+    archive = directory / f"tar.{compression}"
+    with tarfile.open(archive, f"w:{compression}") as tar:
         info = tarfile.TarInfo("./control")
         info.size = len(control)
         tar.addfile(info, io.BytesIO(control))
-    deb = directory / f"dev.idroid.ext.appleauth_{version}_{arch}.deb"
-    subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "pack_deb.py"), archive, archive, deb],
-        check=True, capture_output=True,
-    )
+    deb = directory / f"{package}_{version}_{arch}.deb"
+    if compression == "gz":
+        subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "pack_deb.py"), archive, archive, deb],
+            check=True, capture_output=True,
+        )
+    else:
+        def ar_member(name, data):
+            hdr = f"{name:<16}{0:<12d}{0:<6d}{0:<6d}{'100644':<8}{len(data):<10d}`\n".encode("ascii")
+            return hdr + data + (b"\n" if len(data) % 2 else b"")
+        raw = archive.read_bytes()
+        deb.write_bytes(
+            b"!<arch>\n"
+            + ar_member("debian-binary", b"2.0\n")
+            + ar_member(f"control.tar.{compression}", raw)
+            + ar_member(f"data.tar.{compression}", raw)
+        )
     archive.unlink()
     return deb
 
@@ -135,6 +153,58 @@ class ArchitectureTests(unittest.TestCase):
         )
         self.assertTrue((out / "debs" / made[0].name).is_file())
         self.assertFalse((out / "debs" / arm64e).exists())
+
+    def test_upstream_ellekit_dependency_indexed_without_affecting_site(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        debs = Path(tmp.name) / "debs"
+        debs.mkdir()
+        iauth_deb = make_deb(debs, "0.7.0", "iphoneos-arm64e")
+        ek_deb = make_deb(
+            debs,
+            "1.2-3",
+            "iphoneos-arm64e",
+            package="ellekit",
+            extra_fields=(
+                "Name: ElleKit\n"
+                "Section: Tweak Injection\n"
+                "Icon: https://ellekit.space/logos/logo.png\n"
+            ),
+            compression="xz",
+        )
+        urls = {
+            iauth_deb.name: f"https://github.com/tiann/iauth/releases/download/v0.7.0/{iauth_deb.name}",
+            ek_deb.name: f"https://github.com/owngoal-dev/ellekit/releases/download/v1.2-3/{ek_deb.name}",
+        }
+        urls_file = Path(tmp.name) / "deb-urls.json"
+        urls_file.write_text(json.dumps(urls), encoding="utf-8")
+        out = Path(tmp.name) / "out"
+        subprocess.run(
+            [
+                sys.executable, str(SCRIPT), "--debs-dir", str(debs),
+                "--deb-urls", str(urls_file),
+                "--out-dir", str(out),
+                "--static-dir", str(ROOT / "repo"),
+                "--site-dir", str(ROOT / "site"),
+                "--base-url", "https://example.test",
+            ],
+            check=True, capture_output=True, text=True,
+        )
+        stanzas = {
+            s["Package"]: s
+            for s in (
+                dict(line.split(": ", 1) for line in stanza.splitlines())
+                for stanza in (out / "Packages").read_text().split("\n\n")
+            )
+        }
+        self.assertEqual(set(stanzas), {"dev.idroid.ext.appleauth", "ellekit"})
+        self.assertEqual(stanzas["ellekit"]["Filename"], urls[ek_deb.name])
+        self.assertEqual(stanzas["ellekit"]["Icon"], "https://ellekit.space/logos/logo.png")
+        self.assertNotIn("SileoDepiction", stanzas["ellekit"])
+        self.assertFalse((out / "debs").exists())
+        page = (out / "install" / "index.html").read_text(encoding="utf-8")
+        self.assertIn(urls[iauth_deb.name], page)
+        self.assertNotIn(ek_deb.name, page)
 
     def test_invalid_external_deb_urls_are_rejected(self):
         tmp = tempfile.TemporaryDirectory()
