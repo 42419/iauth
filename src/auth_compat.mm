@@ -6094,6 +6094,10 @@ bool name_in(const char* name, const char* const* list, size_t count) {
 
 }  // namespace
 
+extern "C" void auth_compat_log_cstr(const char* msg) {
+  if (msg) logf("%s", msg);
+}
+
 __attribute__((constructor))
 static void auth_compat_init(void) {
   const char* p = getprogname();
