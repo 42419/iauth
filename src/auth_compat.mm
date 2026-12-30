@@ -25,6 +25,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
+#include <memory>
 #include <netinet/in.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -34,9 +35,32 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 @interface IDroidNoRedirectDelegate : NSObject <NSURLSessionTaskDelegate>
+@end
+
+// Stands in for the IXAppInstallCoordinator that AppInstallObserver reads the bundle ID from.
+@interface IDroidProgressCoordinator : NSObject
+@property (nonatomic, copy) NSString* bundleID;
+@property (nonatomic, strong) NSUUID* uniqueIdentifier;
+@end
+@implementation IDroidProgressCoordinator
+@end
+
+// The parts of IXAppInstallCoordinator and IXPromisedStreamingZipTransfer used below.
+@protocol IDroidInstallCoordinator
+- (BOOL)hasAppAssetPromise;
+- (BOOL)setAppAssetPromise:(id)promise error:(NSError* __autoreleasing*)error;
+@end
+@protocol IDroidZipPromise
+- (instancetype)initWithName:(NSString*)name
+                      client:(unsigned long long)client
+         streamingZipOptions:(NSDictionary*)options
+                 archiveSize:(unsigned long long)archiveSize
+             diskSpaceNeeded:(unsigned long long)diskSpaceNeeded;
+- (void)setPercentComplete:(double)fraction;
 @end
 
 @implementation IDroidNoRedirectDelegate
@@ -2277,6 +2301,76 @@ static NSString* join_key_names(NSDictionary* d) {
 static NSString* const kMacStoreUA =
     @"MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)";
 
+// buyProduct refuses an app whose Mac version needs a newer macOS than the one named here, so name the
+// macOS idroid-anisetted already gives iCloud (kClientInfoGsa). Sign-in keeps kMacStoreUA: the store
+// tokens are aligned with it.
+static NSString* const kMacStoreBuyUA =
+    @"MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 26.6; 25F84) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)";
+
+// MZBuy answers HTTP 500 when an app that has both a Mac and an iPhone build is got for the first time.
+// AMS takes no other answer in place of that one, so the hook gets the app through the Configurator,
+// has the purchase repeated as the download of an owned app, and answers the repeated one.
+static pthread_mutex_t g_redownload_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSNumber*, NSNumber*>* g_redownload_since = nil;  // item -> monotonic_ms
+static NSMutableDictionary<NSNumber*, NSDictionary*>* g_redownload_answer = nil;  // item -> what to answer
+
+// False when the item was already repeated a moment ago, so that a lasting error reaches the App Store.
+static bool begin_redownload(uint64_t item) {
+  const int64_t now = monotonic_ms();
+  pthread_mutex_lock(&g_redownload_mu);
+  if (!g_redownload_since) g_redownload_since = [NSMutableDictionary dictionary];
+  NSNumber* since = g_redownload_since[@(item)];
+  const bool fresh = !since || now - since.longLongValue > 30000LL;
+  if (fresh) g_redownload_since[@(item)] = @(now);
+  pthread_mutex_unlock(&g_redownload_mu);
+  return fresh;
+}
+
+static void set_redownload_answer(uint64_t item, NSDictionary* answer) {
+  pthread_mutex_lock(&g_redownload_mu);
+  if (!g_redownload_answer) g_redownload_answer = [NSMutableDictionary dictionary];
+  g_redownload_answer[@(item)] = answer;
+  g_redownload_since[@(item)] = @(monotonic_ms());
+  pthread_mutex_unlock(&g_redownload_mu);
+}
+
+static NSDictionary* take_redownload_answer(uint64_t item) {
+  pthread_mutex_lock(&g_redownload_mu);
+  NSDictionary* answer = g_redownload_answer[@(item)];
+  NSNumber* since = g_redownload_since[@(item)];
+  if (answer) {
+    [g_redownload_answer removeObjectForKey:@(item)];
+    [g_redownload_since removeObjectForKey:@(item)];
+  }
+  pthread_mutex_unlock(&g_redownload_mu);
+  return since && monotonic_ms() - since.longLongValue <= 30000LL ? answer : nil;
+}
+
+static void rewrite_buy_as_redownload(NSMutableURLRequest* req) {
+  NSData* body = req.HTTPBody;
+  if (body.length == 0) return;
+  NSPropertyListFormat format = NSPropertyListXMLFormat_v1_0;
+  id fields = [NSPropertyListSerialization propertyListWithData:body options:0 format:&format error:nil];
+  if (![fields isKindOfClass:[NSDictionary class]] || ![fields[@"pricingParameters"] isEqual:@"STDQ"]) return;
+  id item = fields[@"salableAdamId"];
+  if (![item respondsToSelector:@selector(longLongValue)]) return;
+  pthread_mutex_lock(&g_redownload_mu);
+  NSNumber* since = g_redownload_since[@([item longLongValue])];
+  pthread_mutex_unlock(&g_redownload_mu);
+  if (!since || monotonic_ms() - since.longLongValue > 30000LL) return;
+  NSMutableDictionary* changed = [(NSDictionary*)fields mutableCopy];
+  changed[@"pricingParameters"] = @"STDRDL";
+  [changed removeObjectForKey:@"appExtVrsId"];  // the App Store names no version for an owned app
+  NSData* data = [NSPropertyListSerialization dataWithPropertyList:changed format:format options:0 error:nil];
+  if (data.length == 0) return;
+  req.HTTPBody = data;
+  if ([req valueForHTTPHeaderField:@"Content-Length"]) {
+    [req setValue:[NSString stringWithFormat:@"%lu", static_cast<unsigned long>(data.length)]
+        forHTTPHeaderField:@"Content-Length"];
+  }
+  logf("rewrite buyProduct item=%lld as a redownload", [item longLongValue]);
+}
+
 static bool dd_is_buy_path(NSString* path);
 static bool dd_is_store_buy_host(NSString* host);
 
@@ -2297,10 +2391,11 @@ static id rewrite_store_request(id req) {
   if (g_is_appstored && dd_is_store_buy_host(host) && dd_is_buy_path(path)) {
     NSMutableURLRequest* mreq = [urlReq mutableCopy];
     if (!mreq) return req;
-    [mreq setValue:kMacStoreUA forHTTPHeaderField:@"User-Agent"];
+    [mreq setValue:kMacStoreBuyUA forHTTPHeaderField:@"User-Agent"];
     [mreq setValue:nil forHTTPHeaderField:@"X-Apple-TA-Device"];
     [mreq setValue:nil forHTTPHeaderField:@"X-Apple-TA-OS-Version"];
     logf("rewrite POST %s User-Agent -> MacAppStore (dt:1)", path.UTF8String ?: "/");
+    rewrite_buy_as_redownload(mreq);
     return mreq;
   }
 
@@ -2315,7 +2410,8 @@ static id rewrite_store_request(id req) {
   if (mode == AuthNativeMode::kMacFast || mode == AuthNativeMode::kFast) {
     NSURLComponents* comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
     if (!comps) return req;
-    comps.path = @"/auth/v1/native/fast";
+    // Without the trailing slash Apple may answer with a redirect. NSURL.path leaves the slash out.
+    comps.path = @"/auth/v1/native/fast/";
     if (!comps.URL) return req;
     mreq.URL = comps.URL;
     if (mode == AuthNativeMode::kMacFast) {
@@ -2324,9 +2420,9 @@ static id rewrite_store_request(id req) {
       if (get_cached_gsa_identity(nullptr, nullptr, &lu) && lu.length > 0) {
         [mreq setValue:lu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
       }
-      logf("rewrite POST /auth/v1/native -> /auth/v1/native/fast + MacAppStore (dt:1)");
+      logf("rewrite POST /auth/v1/native -> /auth/v1/native/fast/ + MacAppStore (dt:1)");
     } else {
-      logf("rewrite POST /auth/v1/native -> /auth/v1/native/fast");
+      logf("rewrite POST /auth/v1/native -> /auth/v1/native/fast/");
     }
     return mreq;
   }
@@ -2361,6 +2457,57 @@ static NSData* fetch_kbsync_with_hw(uint64_t dsid, NSString* hwHint, char* outHe
 static std::atomic<int> g_dd_last_purchase_free{-1};
 static std::atomic<int64_t> g_dd_last_purchase_free_ms{0};
 
+// The account of the purchase being sent. MZBuy (dt:1) does not know its name and asks to
+// "Enter the password for [?].", so the prompt gets it from here. Never log the name.
+static uint64_t account_extract_dsid(id account);
+static pthread_mutex_t g_buy_account_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSString* g_buy_account_name = nil;
+static uint64_t g_buy_account_dsid = 0ULL;
+
+static void remember_buy_account(id account) {
+  SEL nameSel = sel_registerName("username");
+  if (![account respondsToSelector:nameSel]) return;
+  id name = ((id (*)(id, SEL))objc_msgSend)(account, nameSel);
+  uint64_t dsid = account_extract_dsid(account);
+  if (![name isKindOfClass:[NSString class]] || [(NSString*)name length] == 0 || dsid == 0) return;
+  pthread_mutex_lock(&g_buy_account_mu);
+  g_buy_account_name = [(NSString*)name copy];
+  g_buy_account_dsid = dsid;
+  pthread_mutex_unlock(&g_buy_account_mu);
+}
+
+// Text for a log line, without the account name name_account_in_dialog may have put in it.
+static NSString* without_buy_account_name(NSString* text) {
+  pthread_mutex_lock(&g_buy_account_mu);
+  NSString* name = g_buy_account_name;
+  pthread_mutex_unlock(&g_buy_account_mu);
+  if (!name || ![text isKindOfClass:[NSString class]]) return text;
+  return [text stringByReplacingOccurrencesOfString:name withString:@"[account]"];
+}
+
+// A copy of a purchase response whose dialog names the account where Apple left "[?]".
+// The placeholder is the same in every language.
+static id name_account_in_dialog(id response, uint64_t dsid) {
+  if (![response isKindOfClass:[NSDictionary class]]) return response;
+  NSDictionary* dialog = ((NSDictionary*)response)[@"dialog"];
+  if (![dialog isKindOfClass:[NSDictionary class]]) return response;
+  pthread_mutex_lock(&g_buy_account_mu);
+  NSString* name = (dsid != 0 && dsid == g_buy_account_dsid) ? g_buy_account_name : nil;
+  pthread_mutex_unlock(&g_buy_account_mu);
+  if (!name) return response;
+  NSMutableDictionary* named = nil;
+  for (NSString* key in @[@"message", @"explanation"]) {
+    NSString* text = dialog[key];
+    if (![text isKindOfClass:[NSString class]] || ![text containsString:@"[?]"]) continue;
+    if (!named) named = [dialog mutableCopy];
+    named[key] = [text stringByReplacingOccurrencesOfString:@"[?]" withString:name];
+  }
+  if (!named) return response;
+  NSMutableDictionary* copy = [(NSDictionary*)response mutableCopy];
+  copy[@"dialog"] = named;
+  return copy;
+}
+
 static id (*orig_ams_encode_purchase)(id, SEL) = nullptr;
 static id hook_ams_encode_purchase(id self, SEL _cmd) {
   int has_acct = 0;
@@ -2376,7 +2523,9 @@ static id hook_ams_encode_purchase(id self, SEL _cmd) {
       ? ((id (*)(id, SEL))objc_msgSend)(self, infoSel) : nil;
   if (info) {
     if ([info respondsToSelector:sel_registerName("account")]) {
-      has_acct = (((id (*)(id, SEL))objc_msgSend)(info, sel_registerName("account")) != nil) ? 1 : 0;
+      id account = ((id (*)(id, SEL))objc_msgSend)(info, sel_registerName("account"));
+      has_acct = (account != nil) ? 1 : 0;
+      if (g_is_appstored) remember_buy_account(account);
     }
     if ([info respondsToSelector:sel_registerName("isFree")]) {
       is_free = ((BOOL (*)(id, SEL))objc_msgSend)(info, sel_registerName("isFree")) ? 1 : 0;
@@ -2495,8 +2644,8 @@ static NSString* describe_dialog_request(id req) {
     }
   }
   return [NSString stringWithFormat:@"title=\"%@\" msg=\"%@\" btns=[%@]",
-          [title isKindOfClass:[NSString class]] ? title : @"none",
-          [msg isKindOfClass:[NSString class]] ? msg : @"none",
+          [title isKindOfClass:[NSString class]] ? without_buy_account_name(title) : @"none",
+          [msg isKindOfClass:[NSString class]] ? without_buy_account_name(msg) : @"none",
           [bdesc componentsJoinedByString:@","]];
 }
 
@@ -2519,6 +2668,7 @@ static bool dd_is_buy_path(NSString* path);
 static void dd_cache_sinf(uint64_t itemId, NSString* bid, NSData* sinf);
 static void dd_cache_sinfs(uint64_t itemId, NSString* bid, NSArray<NSData*>* sinfs);
 static NSArray<NSData*>* dd_extract_sinfs_array(id sinfsObj);
+static void dd_fairplay_prefetch(NSDictionary* buyReply);
 static void dd_extract_buy_context_from_task(id task, uint64_t* itemIdOut, uint64_t* evidOut,
                                              uint64_t* dsidOut, NSString* __autoreleasing* hostOut,
                                              NSString* __autoreleasing* sfOut,
@@ -2531,7 +2681,14 @@ static bool request_configurator_acquire(uint64_t itemId, uint64_t evid, uint64_
                                          bool savedSessionOnly,
                                          NSData* __autoreleasing* outData,
                                          NSDictionary* __autoreleasing* outDict,
+                                         NSArray<NSNumber*>* __autoreleasing* outBundleItems,
                                          NSString* __autoreleasing* outErr);
+static bool acquire_bundle_items(NSArray<NSNumber*>* items, uint64_t dsid, NSString* buyHost,
+                                 NSString* sf, NSString* xtok, NSString* cookieRaw,
+                                 bool autoPurchase, bool savedSessionOnly,
+                                 NSData* __autoreleasing* outData,
+                                 NSDictionary* __autoreleasing* outDict,
+                                 NSString* __autoreleasing* outErr);
 
 static bool is_sign_in_required_buy_response(NSDictionary* pd) {
   if (![pd isKindOfClass:[NSDictionary class]]) return false;
@@ -2539,7 +2696,9 @@ static bool is_sign_in_required_buy_response(NSDictionary* pd) {
                 : ([pd[@"items"] isKindOfClass:[NSArray class]] ? pd[@"items"] : nil);
   if (list.count > 0) return false;
   id ft = pd[@"failureType"];
-  return [ft respondsToSelector:@selector(integerValue)] && [ft integerValue] == 2072;
+  // Apple sends either one with the same dialog. When it picks which is not known.
+  const long type = [ft respondsToSelector:@selector(integerValue)] ? static_cast<long>([ft integerValue]) : 0;
+  return type == 2071 || type == 2072;
 }
 
 static bool str_contains_any_ci(NSString* s, NSArray<NSString*>* needles) {
@@ -2581,6 +2740,8 @@ static bool is_incompatible_buy_response(NSDictionary* pd) {
       @"互換性がありません", @"互換性がない",
       @"mzbuy.incompatible", @"incompatibledevice", @"devicenotsupported",
       @"notsupportedondevice", @"app not compatible",
+      // The app needs a newer macOS than kMacStoreBuyUA names; its iPhone build does not.
+      @"requires macos", @"requires os x", @"需要 macos", @"需要macos",
     ];
   });
 
@@ -2652,7 +2813,136 @@ static NSData* extract_configurator_auth_payload(id req) {
                                          options:0 error:nil];
 }
 
-// Schedule Configurator session bootstrap AFTER /auth/v1/native/fast succeeds (avoids HTTP 429 race).
+// When the App Store's password sheet for a purchase was last answered.
+static std::atomic<int64_t> g_last_auth_done_ms{0};
+
+static bool store_password_just_entered() {
+  const int64_t at = g_last_auth_done_ms.load(std::memory_order_acquire);
+  return at > 0 && monotonic_ms() - at < 60000LL;
+}
+
+// How long accountsd waits after the App Store's password check before it signs in as Configurator.
+constexpr int64_t kConfiguratorBootstrapDelayMs = 3000;
+
+// Apple stops accepting purchases from a Configurator session some time after its sign-in. In the logs it
+// took them for up to 10 minutes and refused them after 23, so an older one is renewed when it can be.
+constexpr long long kConfiguratorSessionFreshSec = 600;
+
+// GET /v1/configurator/status, true only when the daemon answers that there is no session.
+static bool configurator_signed_out() {
+  int st = 0;
+  std::vector<uint8_t> resp;
+  if (!local_http("GET", "/v1/configurator/status", nullptr, nullptr, 0, &st, resp) || st != 200 || resp.empty()) {
+    return false;
+  }
+  id status = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:resp.data() length:resp.size()]
+                                              options:0 error:nil];
+  return [status isKindOfClass:[NSDictionary class]] && status[@"authenticated"] && ![status[@"authenticated"] boolValue];
+}
+
+// The App Store just checked the password. If Apple accepted it, or only turned the check away, accountsd
+// is starting a Configurator session with it (schedule_configurator_bootstrap); wait for that. False if
+// none is on its way, as after a cancelled or wrong password.
+static bool wait_for_configurator_session() {
+  const int64_t start = monotonic_ms();
+  bool begun = false;
+  for (;;) {
+    int st = 0;
+    std::vector<uint8_t> resp;
+    if (!local_http("GET", "/v1/configurator/status", nullptr, nullptr, 0, &st, resp) || st != 200 || resp.empty()) {
+      return false;
+    }
+    id status = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:resp.data() length:resp.size()]
+                                                options:0 error:nil];
+    if (![status isKindOfClass:[NSDictionary class]]) return false;
+    if ([status[@"authenticated"] boolValue]) return true;
+    const bool running = [status[@"authenticating"] boolValue];
+    if (begun && !running) return false;  // refused, or it needs a two-factor code
+    begun = begun || running;
+    const int64_t waited = monotonic_ms() - start;
+    if (waited > (begun ? 40000LL : kConfiguratorBootstrapDelayMs + 1500LL)) return false;
+    usleep(250000);
+  }
+}
+
+// The purchase went through, but for the Mac build of an app that also has an iPhone one. The reply's
+// version, metadata and asset all describe that build, and installd refuses the iPhone app under them.
+static bool is_mac_build_buy_response(NSDictionary* pd) {
+  if (![pd isKindOfClass:[NSDictionary class]]) return false;
+  NSArray* list = [pd[@"songList"] isKindOfClass:[NSArray class]] ? pd[@"songList"]
+                : ([pd[@"items"] isKindOfClass:[NSArray class]] ? pd[@"items"] : nil);
+  if (list.count != 1 || ![list[0] isKindOfClass:[NSDictionary class]]) return false;
+  NSDictionary* item = (NSDictionary*)list[0];
+  id url = item[@"URL"] ?: item[@"url"];
+  if (![url isKindOfClass:[NSString class]]) return false;
+  NSString* host = [NSURL URLWithString:(NSString*)url].host.lowercaseString;
+  return [host isEqualToString:@"osxapps.itunes.apple.com"];
+}
+
+// The purchase went through but brings nothing to download. MZBuy answers a free app bundle like this
+// when it sells it to a Mac: the account owns the apps, and appstored has nothing to install.
+static bool is_empty_buy_response(NSDictionary* pd) {
+  if (![pd isKindOfClass:[NSDictionary class]]) return false;
+  if (!pd[@"jingleDocType"] || pd[@"failureType"] || pd[@"dialog"]) return false;
+  id status = pd[@"status"];
+  if (![status respondsToSelector:@selector(integerValue)] || [status integerValue] != 0) return false;
+  for (NSString* key in @[@"songList", @"items"]) {
+    if ([pd[key] isKindOfClass:[NSArray class]] && [(NSArray*)pd[key] count] > 0) return false;
+  }
+  return true;
+}
+
+// An in-app purchase or a subscription has nothing to download either, and rightly so.
+static bool is_in_app_buy_request(id task) {
+  if (![task isKindOfClass:[NSURLSessionTask class]]) return false;
+  NSURLSessionTask* t = (NSURLSessionTask*)task;
+  NSData* body = t.currentRequest.HTTPBody ?: t.originalRequest.HTTPBody;
+  if (body.length == 0) return false;
+  id fields = [NSPropertyListSerialization propertyListWithData:body options:0 format:NULL error:nil];
+  return [fields isKindOfClass:[NSDictionary class]] && [fields[@"productType"] isEqual:@"A"];
+}
+
+// "App Not Compatible" is a dead end when all that is missing is the Configurator session. Say so, and
+// where to start one: Apple wants a two-factor code for it, which only the iAuth app can ask for.
+// The iAuth app's own translation of `english`, so the dialog names its section the way the app
+// does. nil if the file can't be read from here or has no such text.
+static NSString* iauth_app_text(NSString* english) {
+  static const char* const appPath = idroid_jbpath("/Applications/AppleAuthImporter.app");
+  NSBundle* app = [NSBundle bundleWithPath:@(appPath)];
+  NSString* lang = [NSBundle preferredLocalizationsFromArray:app.localizations ?: @[]
+                                              forPreferences:NSLocale.preferredLanguages].firstObject;
+  NSString* path = lang ? [app pathForResource:@"Localizable" ofType:@"strings"
+                                   inDirectory:nil forLocalization:lang] : nil;
+  NSString* text = path ? [NSDictionary dictionaryWithContentsOfFile:path][english] : nil;
+  return [text isKindOfClass:[NSString class]] ? text : nil;
+}
+
+static id ask_for_configurator_sign_in(id response) {
+  if (![response isKindOfClass:[NSDictionary class]]) return response;
+  NSDictionary* dialog = ((NSDictionary*)response)[@"dialog"];
+  if (![dialog isKindOfClass:[NSDictionary class]]) return response;
+  bool chinese = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
+  NSMutableDictionary* pointer = [dialog mutableCopy];
+  NSString* title = @"Sign In with iAuth";
+  NSString* body = @"Open the iAuth app, sign in under “iPhone-only apps”, then download this app again.";
+  pointer[@"message"] = iauth_app_text(title) ?: (chinese ? @"需要在 iAuth 中登录" : title);
+  pointer[@"explanation"] = iauth_app_text(body)
+      ?: (chinese ? @"请打开 iAuth App，在“仅限 iPhone 的 App”下登录，然后重新下载此 App。" : body);
+  NSMutableDictionary* copy = [(NSDictionary*)response mutableCopy];
+  copy[@"dialog"] = pointer;
+  return copy;
+}
+
+// True when Apple turned the password check away without judging the password: rate limit or outage.
+static bool store_auth_was_throttled(id error) {
+  if (![error isKindOfClass:[NSError class]]) return false;
+  id status = ((NSError*)error).userInfo[@"AMSStatusCode"];
+  if (![status respondsToSelector:@selector(integerValue)]) return false;
+  long http = static_cast<long>([status integerValue]);
+  return http == 429 || http == 503;
+}
+
+// Schedule Configurator session bootstrap AFTER /auth/v1/native/fast has answered (avoids HTTP 429 race).
 static void schedule_configurator_bootstrap(NSData* jbody, NSString* dsidStr) {
   if (!jbody.length) return;
   int64_t now = monotonic_ms();
@@ -2662,7 +2952,7 @@ static void schedule_configurator_bootstrap(NSData* jbody, NSString* dsidStr) {
 
   NSData* bodyCopy = [jbody copy];
   NSString* dsidCopy = [dsidStr copy];
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC),
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kConfiguratorBootstrapDelayMs * NSEC_PER_MSEC),
                  dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     @autoreleasepool {
       int sst = 0;
@@ -2673,9 +2963,11 @@ static void schedule_configurator_bootstrap(NSData* jbody, NSString* dsidStr) {
                                                 options:0 error:nil];
         if ([sj isKindOfClass:[NSDictionary class]] && [sj[@"authenticated"] boolValue]) {
           NSString* curDsid = [sj[@"dsid"] isKindOfClass:[NSString class]] ? sj[@"dsid"] : @"";
-          if (dsidCopy.length == 0 || [curDsid isEqualToString:dsidCopy]) {
-            logf("Configurator bootstrap skipped (already authenticated dsid=%s)",
-                 curDsid.UTF8String ?: "?");
+          id ageObj = sj[@"age"];
+          const long long age = [ageObj isKindOfClass:[NSNumber class]] ? [ageObj longLongValue] : -1;
+          if ((dsidCopy.length == 0 || [curDsid isEqualToString:dsidCopy]) &&
+              age >= 0 && age < kConfiguratorSessionFreshSec) {
+            logf("Configurator bootstrap skipped (signed in %llds ago)", age);
             return;
           }
         }
@@ -2687,6 +2979,53 @@ static void schedule_configurator_bootstrap(NSData* jbody, NSString* dsidStr) {
       logf("Configurator bootstrap auth ok=%d http=%d", ok ? 1 : 0, st);
     }
   });
+}
+
+// Make the Configurator's reply the one appstored reads for this purchase, and keep its keys.
+static void adopt_configurator_reply(id task, NSData* data, NSDictionary* reply, uint64_t itemId, bool isBundle) {
+  if (task) {
+    objc_setAssociatedObject(task, &kSynthBuyAssocKey, @{@"data": data, @"obj": reply}, OBJC_ASSOCIATION_RETAIN);
+  }
+  NSArray* songs = [reply[@"songList"] isKindOfClass:[NSArray class]] ? (NSArray*)reply[@"songList"] : nil;
+  for (id song in songs) {
+    if (![song isKindOfClass:[NSDictionary class]]) continue;
+    NSDictionary* it0 = (NSDictionary*)song;
+    NSDictionary* md = [it0[@"metadata"] isKindOfClass:[NSDictionary class]] ? it0[@"metadata"] : nil;
+    NSString* bid = [md[@"softwareVersionBundleId"] isKindOfClass:[NSString class]]
+        ? md[@"softwareVersionBundleId"] : nil;
+    // A bundle's apps each have their own key; a single app is the one asked for.
+    uint64_t songItem = isBundle ? parse_u64_obj(it0[@"songId"] ?: md[@"itemId"] ?: md[@"item-id"]) : itemId;
+    NSArray<NSData*>* sinfBlobs = dd_extract_sinfs_array(it0[@"sinfs"]);
+    if (sinfBlobs.count > 0) {
+      dd_cache_sinf(songItem, bid, sinfBlobs[0]);
+      dd_cache_sinfs(songItem, bid, sinfBlobs);
+    }
+  }
+}
+
+// What to answer once the purchase that ended in a server error is repeated: the app, or, when only
+// the Configurator session is missing, the pointer to the iAuth app. nil if there is neither.
+static NSDictionary* answer_for_redownload(uint64_t itemId, uint64_t dsid, NSString* host, NSString* sf,
+                                           NSString* xtok, NSString* cookieRaw) {
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    NSData* data = nil;
+    NSDictionary* reply = nil;
+    NSString* err = nil;
+    if (request_configurator_acquire(itemId, 0, dsid, host, sf, xtok, cookieRaw, true, false,
+                                     &data, &reply, nullptr, &err)) {
+      return @{@"data": data, @"obj": reply};
+    }
+    logf("Configurator miss after a server error item=%llu err=%s",
+         static_cast<unsigned long long>(itemId), err.UTF8String ?: "unknown");
+    if (![err hasPrefix:@"HTTP 401"]) return nil;
+    if (attempt > 0 || !store_password_just_entered() || !wait_for_configurator_session()) break;
+  }
+  if (!configurator_signed_out()) return nil;
+  NSDictionary* dialog = @{@"message": @"", @"explanation": @"", @"defaultButton": @"ok", @"okButtonString": @"OK"};
+  id reply = ask_for_configurator_sign_in(@{
+    @"failureType": @"", @"customerMessage": @"", @"cancel-purchase-batch": @YES, @"dialog": dialog,
+  });
+  return @{@"obj": reply};
 }
 
 // Observe EVERY buyProduct / purchase protocol response (including intermediate retries/dialogs)
@@ -2797,6 +3136,12 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
        custMsg ? custMsg.UTF8String : "none",
        dlgSummary.UTF8String ?: "none");
 
+  if (g_is_appstored && dd_is_buy_path(path)) {
+    uint64_t dsid = 0;
+    dd_extract_buy_context_from_task(task, nullptr, nullptr, &dsid, nullptr, nullptr, nullptr, nullptr, nullptr);
+    decodedObj = name_account_in_dialog(decodedObj, dsid);
+  }
+
   if (completion) {
     void (^origComp)(id) = [(void (^)(id))completion copy];
     NSString* pathCopy = [path copy];
@@ -2841,17 +3186,77 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
       origComp(urlAction);
     };
 
+    if (g_is_appstored && dd_is_buy_path(path) && httpSt == 500 &&
+        ![decodedObj isKindOfClass:[NSDictionary class]]) {
+      uint64_t itemId = 0;
+      uint64_t evid = 0;
+      uint64_t dsid = 0;
+      NSString* buyHost = nil;
+      NSString* sf = nil;
+      NSString* xtok = nil;
+      NSString* cookieRaw = nil;
+      bool isFreeOrRdl = false;
+      dd_extract_buy_context_from_task(task, &itemId, &evid, &dsid, &buyHost, &sf, &xtok,
+                                       &cookieRaw, &isFreeOrRdl);
+      Class actionClass = objc_getClass("AMSURLAction");
+      SEL retrySel = sel_registerName("retryAction");
+      if (itemId > 0 && isFreeOrRdl && [(id)actionClass respondsToSelector:retrySel] &&
+          begin_redownload(itemId)) {
+        logf("PurchaseProtoResp server error on a free purchase item=%llu -> Configurator",
+             static_cast<unsigned long long>(itemId));
+        id selfStrong = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+          @autoreleasepool {
+            NSDictionary* answer = answer_for_redownload(itemId, dsid, buyHost, sf, xtok, cookieRaw);
+            if (answer) {
+              set_redownload_answer(itemId, answer);
+              wrapped(((id (*)(id, SEL))objc_msgSend)((id)actionClass, retrySel));
+            } else if (orig_purchase_proto_handle) {
+              orig_purchase_proto_handle(selfStrong, _cmd, task, metrics, decodedObj, wrapped);
+            }
+          }
+        });
+        return;
+      }
+    }
+
+    if (g_is_appstored && dd_is_buy_path(path) && [decodedObj isKindOfClass:[NSDictionary class]]) {
+      uint64_t itemId = 0;
+      dd_extract_buy_context_from_task(task, &itemId, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                       nullptr, nullptr);
+      NSDictionary* answer = itemId > 0 ? take_redownload_answer(itemId) : nil;
+      if (answer) {
+        NSDictionary* reply = answer[@"obj"];
+        NSData* data = answer[@"data"];
+        logf("PurchaseProtoResp repeated purchase item=%llu: answering with %s",
+             static_cast<unsigned long long>(itemId), data ? "the Configurator's reply" : "the way to sign in");
+        if (data) {
+          adopt_configurator_reply(task, data, reply, itemId, false);
+          dd_fairplay_prefetch(reply);
+        }
+        if (orig_purchase_proto_handle) {
+          orig_purchase_proto_handle(self, _cmd, task, metrics, reply, wrapped);
+        }
+        return;
+      }
+    }
+
     // Route buyProduct through idroid-anisetted's Apple Configurator channel when:
     //   (a) MZBuy under MacAppStore (dt:1) rejects an iOS-only app as "App Not Compatible", OR
     //   (b) MZBuy returns fail=2072 ("Sign-In Required") on a free/redownload purchase AND a
     //       Configurator session is already authenticated (avoids Apple's HTTP 429 on rapid
-    //       /auth/v1/native/fast re-auth and directly acquires iOS-only apps in one shot).
+    //       /auth/v1/native/fast re-auth and directly acquires iOS-only apps in one shot), OR
+    //   (c) MZBuy sells the Mac build of an app: the Configurator reply describes the iPhone build, OR
+    //   (d) MZBuy sells an app bundle but lists none of its apps: get them one by one.
     if (g_is_appstored && dd_is_buy_path(path) &&
         [decodedObj isKindOfClass:[NSDictionary class]]) {
       NSDictionary* decDict = (NSDictionary*)decodedObj;
       bool isIncompat = is_incompatible_buy_response(decDict);
       bool isSignInReq = !isIncompat && is_sign_in_required_buy_response(decDict);
-      if (isIncompat || isSignInReq) {
+      bool isMacBuild = !isIncompat && !isSignInReq && is_mac_build_buy_response(decDict);
+      bool isEmpty = !isIncompat && !isSignInReq && is_empty_buy_response(decDict) &&
+                     !is_in_app_buy_request(task);
+      if (isIncompat || isSignInReq || isMacBuild || isEmpty) {
         uint64_t itemId = 0;
         uint64_t evid = 0;
         uint64_t dsid = 0;
@@ -2862,8 +3267,11 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
         bool isFreeOrRdl = false;
         dd_extract_buy_context_from_task(task, &itemId, &evid, &dsid, &buyHost, &sf, &xtok,
                                          &cookieRaw, &isFreeOrRdl);
-        if (itemId > 0 && (isIncompat || isFreeOrRdl)) {
-          const char* reasonTag = isIncompat ? "incompatible" : "signin-2072-free";
+        // names the Mac build; the daemon looks up the iPhone one, or a bundle's apps
+        if (isMacBuild || isEmpty) evid = 0;
+        if (itemId > 0 && (isIncompat || isMacBuild || isFreeOrRdl)) {
+          const char* reasonTag = isIncompat ? "incompatible" : isMacBuild ? "mac-build"
+                                : isEmpty ? "empty" : "signin-2072-free";
           bool savedOnly = isSignInReq;
           bool autoPurch = isFreeOrRdl;
           logf("PurchaseProtoResp %s item=%llu evid=%llu dsid=%llu free=%d host=%s -> Configurator fallback",
@@ -2878,45 +3286,80 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
           NSString* sfStrong = [sf copy];
           NSString* xtokStrong = [xtok copy];
           NSString* ckStrong = [cookieRaw copy];
-          dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+          // Acquires the app and answers the purchase with it; false, unanswered, if it can't be had.
+          __block bool sessionMissing = false;
+          bool (^acquire)() = ^bool() {
             @autoreleasepool {
               NSData* synthData = nil;
               NSDictionary* synthDict = nil;
               NSString* cfgErr = nil;
-              if (request_configurator_acquire(itemId, evid, dsid, hostStrong, sfStrong, xtokStrong,
-                                               ckStrong, autoPurch, savedOnly,
-                                               &synthData, &synthDict, &cfgErr) &&
-                  synthData.length > 0 && synthDict.count > 0) {
-                NSDictionary* bundle = @{@"data": synthData, @"obj": synthDict};
-                if (taskStrong) {
-                  objc_setAssociatedObject(taskStrong, &kSynthBuyAssocKey, bundle, OBJC_ASSOCIATION_RETAIN);
-                }
+              NSArray<NSNumber*>* bundleItems = nil;
+              bool acquired = request_configurator_acquire(
+                  itemId, evid, dsid, hostStrong, sfStrong, xtokStrong, ckStrong,
+                  autoPurch && !isEmpty,  // this one was just bought; it may be a pre-order
+                  savedOnly, &synthData, &synthDict, &bundleItems, &cfgErr);
+              if (!acquired && bundleItems.count > 0) {
+                acquired = acquire_bundle_items(bundleItems, dsid, hostStrong, sfStrong, xtokStrong,
+                                                ckStrong, autoPurch, savedOnly,
+                                                &synthData, &synthDict, &cfgErr);
+              }
+              if (acquired && synthData.length > 0 && synthDict.count > 0) {
+                adopt_configurator_reply(taskStrong, synthData, synthDict, itemId, bundleItems.count > 0);
                 NSArray* songs = [synthDict[@"songList"] isKindOfClass:[NSArray class]]
                     ? (NSArray*)synthDict[@"songList"] : nil;
-                if (songs.count > 0 && [songs[0] isKindOfClass:[NSDictionary class]]) {
-                  NSDictionary* it0 = (NSDictionary*)songs[0];
-                  NSDictionary* md = [it0[@"metadata"] isKindOfClass:[NSDictionary class]] ? it0[@"metadata"] : nil;
-                  NSString* bid = [md[@"softwareVersionBundleId"] isKindOfClass:[NSString class]]
-                      ? md[@"softwareVersionBundleId"] : nil;
-                  NSArray<NSData*>* sinfBlobs = dd_extract_sinfs_array(it0[@"sinfs"]);
-                  if (sinfBlobs.count > 0) {
-                    dd_cache_sinf(itemId, bid, sinfBlobs[0]);
-                    dd_cache_sinfs(itemId, bid, sinfBlobs);
-                  }
-                }
                 logf("Configurator buyProduct fallback OK (%s) item=%llu songs=%lu bytes=%lu",
                      reasonTag, static_cast<unsigned long long>(itemId),
                      static_cast<unsigned long>(songs.count),
                      static_cast<unsigned long>(synthData.length));
+                dd_fairplay_prefetch(synthDict);
                 if (orig_purchase_proto_handle) {
                   orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong, synthDict, wrapped);
                 }
-                return;
+                return true;
               }
               logf("Configurator buyProduct fallback miss (%s) item=%llu err=%s",
                    reasonTag, static_cast<unsigned long long>(itemId), cfgErr.UTF8String ?: "unknown");
+              sessionMissing = [cfgErr hasPrefix:@"HTTP 401"];
+              return false;
+            }
+          };
+          // With the original answer the App Store asks for the password. If Apple turns that away
+          // but a Configurator session comes out of it, finish the purchase here, not on a second tap.
+          void (^afterSignIn)(id) = ^(id urlAction) {
+            id failure = [urlAction respondsToSelector:sel_registerName("error")]
+                ? ((id (*)(id, SEL))objc_msgSend)(urlAction, sel_registerName("error")) : nil;
+            if (!failure || !sessionMissing) {
+              wrapped(urlAction);
+              return;
+            }
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+              @autoreleasepool {
+                if (wait_for_configurator_session()) {
+                  logf("Configurator session ready after the failed sign-in: finishing the purchase");
+                  if (acquire()) return;
+                }
+                wrapped(urlAction);
+              }
+            });
+          };
+          dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+              if (acquire()) return;
+              // Right after an accepted password the App Store repeats the purchase before the
+              // Configurator session is there. The first try went without it; try again with it.
+              if (!isSignInReq && sessionMissing && store_password_just_entered() &&
+                  wait_for_configurator_session()) {
+                logf("Configurator session ready after the sign-in: finishing the purchase");
+                if (acquire()) return;
+              }
+              id answer = origDecoded;
+              if (isIncompat && configurator_signed_out()) {
+                logf("Configurator session missing: pointing the dialog to the iAuth app");
+                answer = ask_for_configurator_sign_in(origDecoded);
+              }
               if (orig_purchase_proto_handle) {
-                orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong, origDecoded, wrapped);
+                orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong, answer,
+                                           isSignInReq ? afterSignIn : wrapped);
               }
             }
           });
@@ -2925,6 +3368,7 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
       }
     }
 
+    if (g_is_appstored && dd_is_buy_path(path)) dd_fairplay_prefetch(decodedObj);
     if (orig_purchase_proto_handle) orig_purchase_proto_handle(self, _cmd, task, metrics, decodedObj, wrapped);
     return;
   }
@@ -2932,8 +3376,6 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
 }
 
 // appstored PerformPurchaseTask / FailPurchaseTask / PurchaseImportTask / AppInstallDownloadTask
-static std::atomic<int64_t> g_last_auth_done_ms{0};
-
 static NSString* pick_password_policy_action_id(id req, NSString* __autoreleasing* outTitle, bool* outHasAsn) {
   if (outTitle) *outTitle = nil;
   if (outHasAsn) *outHasAsn = false;
@@ -3608,9 +4050,11 @@ static bool request_configurator_acquire(uint64_t itemId, uint64_t evid, uint64_
                                          bool savedSessionOnly,
                                          NSData* __autoreleasing* outData,
                                          NSDictionary* __autoreleasing* outDict,
+                                         NSArray<NSNumber*>* __autoreleasing* outBundleItems,
                                          NSString* __autoreleasing* outErr) {
   if (outData) *outData = nil;
   if (outDict) *outDict = nil;
+  if (outBundleItems) *outBundleItems = nil;
   if (outErr) *outErr = nil;
   if (itemId == 0) {
     if (outErr) *outErr = @"missing item_id";
@@ -3647,6 +4091,9 @@ static bool request_configurator_acquire(uint64_t itemId, uint64_t evid, uint64_
       id ej = [NSJSONSerialization JSONObjectWithData:ed options:0 error:nil];
       if ([ej isKindOfClass:[NSDictionary class]] && [ej[@"error"] isKindOfClass:[NSString class]]) {
         errStr = [NSString stringWithFormat:@"HTTP %d (%@)", st, ej[@"error"]];
+        if (outBundleItems && [ej[@"bundle_items"] isKindOfClass:[NSArray class]]) {
+          *outBundleItems = ej[@"bundle_items"];
+        }
       }
     }
     if (outErr) *outErr = errStr;
@@ -3666,6 +4113,44 @@ static bool request_configurator_acquire(uint64_t itemId, uint64_t evid, uint64_
   }
   if (outData) *outData = plistData;
   if (outDict) *outDict = dict;
+  return true;
+}
+
+// Get a bundle's apps one by one and answer with all of them in one reply, the shape Apple's own
+// has for a bundle. An app that can't be had is left out; false only when none could.
+static bool acquire_bundle_items(NSArray<NSNumber*>* items, uint64_t dsid, NSString* buyHost,
+                                 NSString* sf, NSString* xtok, NSString* cookieRaw,
+                                 bool autoPurchase, bool savedSessionOnly,
+                                 NSData* __autoreleasing* outData,
+                                 NSDictionary* __autoreleasing* outDict,
+                                 NSString* __autoreleasing* outErr) {
+  NSMutableDictionary* reply = nil;
+  NSMutableArray* songs = [NSMutableArray array];
+  for (id item in items) {
+    uint64_t itemId = parse_u64_obj(item);
+    if (itemId == 0) continue;
+    NSData* data = nil;
+    NSDictionary* dict = nil;
+    NSString* err = nil;
+    if (!request_configurator_acquire(itemId, 0, dsid, buyHost, sf, xtok, cookieRaw, autoPurchase,
+                                      savedSessionOnly, &data, &dict, nullptr, &err)) {
+      logf("Configurator bundle app miss item=%llu err=%s", static_cast<unsigned long long>(itemId),
+           err.UTF8String ?: "unknown");
+      if (outErr) *outErr = err;
+      if ([err hasPrefix:@"HTTP 401"]) break;  // the session is gone, for the others too
+      continue;
+    }
+    if (!reply) reply = [dict mutableCopy];
+    [songs addObjectsFromArray:dict[@"songList"]];
+  }
+  if (!reply) return false;
+  reply[@"songList"] = songs;
+  NSData* data = [NSPropertyListSerialization dataWithPropertyList:reply
+                                                            format:NSPropertyListXMLFormat_v1_0
+                                                           options:0 error:nil];
+  if (!data.length) return false;
+  if (outData) *outData = data;
+  if (outDict) *outDict = reply;
   return true;
 }
 
@@ -3769,7 +4254,7 @@ static bool dd_fetch_plaintext_ipa(uint64_t itemId, uint64_t evid, uint64_t dsid
     NSDictionary* synthDict = nil;
     NSString* cfgErr = nil;
     if (request_configurator_acquire(itemId, evid, dsid, buyHost, sf, xtok, buyCookieRaw,
-                                     true, false, &synthData, &synthDict, &cfgErr) &&
+                                     true, false, &synthData, &synthDict, nullptr, &cfgErr) &&
         synthData.length > 0) {
       PlaintextAsset cand;
       if (dd_parse_plaintext_plist(synthData, "Configurator-Daemon", cand)) {
@@ -4046,14 +4531,9 @@ static bool dd_fairplay_available(void) {
   return [obj isKindOfClass:[NSDictionary class]] && [((NSDictionary*)obj)[@"available"] boolValue];
 }
 
-// Ask the daemon to fetch, inject store SINF(s) if absent, and decrypt the source IPA.
-// It returns when the file is ready to be served (or failed); appstored then downloads
-// that local file itself.
-static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NSData*>* sinfs,
-                                      uint64_t itemId, NSString* bid,
-                                      NSString* __autoreleasing* outURL, uint64_t* outSize,
-                                      bool* outPlaintextVerified, bool* outPassthrough) {
-  if (!sourceURL.length) return false;
+// Hand the source IPA to the daemon, which starts on it at once. Returns the asset id.
+static NSString* dd_fairplay_queue_asset(NSString* sourceURL, NSArray<NSData*>* sinfs,
+                                         uint64_t itemId, NSString* bid) {
   NSMutableDictionary* req = [NSMutableDictionary dictionaryWithDictionary:@{
     @"url": sourceURL,
     @"item_id": [NSString stringWithFormat:@"%llu", static_cast<unsigned long long>(itemId)],
@@ -4076,17 +4556,281 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
                        body.bytes, body.length, &st, resp) ||
       st != 200 || resp.empty()) {
     logf("FairPlay asset queue failed item=%llu status=%d", static_cast<unsigned long long>(itemId), st);
-    return false;
+    return nil;
   }
   NSData* d = [NSData dataWithBytes:resp.data() length:resp.size()];
   id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
   NSString* assetId = [obj isKindOfClass:[NSDictionary class]] ? ((NSDictionary*)obj)[@"id"] : nil;
   if (![assetId isKindOfClass:[NSString class]] || assetId.length == 0) {
     logf("FairPlay asset queue invalid response item=%llu", static_cast<unsigned long long>(itemId));
-    return false;
+    return nil;
   }
+  return assetId;
+}
+
+// Downloads and decryptions started when the purchase was answered, by item id. appstored takes up
+// one app at a time, and only some ten seconds after its purchase, so this time is otherwise lost.
+// The daemon runs four jobs at most (kMaxRunningJobs): the apps appstored is on, as many as the App
+// Store downloads at a time, and one that was just bought.
+constexpr long kMaxPreparing = 3;
+constexpr NSUInteger kMaxPrefetched = 1;
+// The daemon vouches for a decrypted app for 15 minutes; past this, start over instead.
+constexpr int64_t kPrefetchMaxAgeMs = 10LL * 60LL * 1000LL;
+static NSMutableDictionary<NSNumber*, NSDictionary*>* g_dd_fp_prefetched = nil;
+
+static bool dd_same_asset(NSString* a, NSString* b) {
+  NSURL* ua = a.length ? [NSURL URLWithString:a] : nil;
+  NSURL* ub = b.length ? [NSURL URLWithString:b] : nil;
+  return ua.path.length > 0 && [ua.path isEqualToString:ub.path] && [ua.host isEqualToString:ub.host];
+}
+
+static void dd_fairplay_prefetch_song(NSDictionary* song) {
+  if (song[@"dpInfo"] != nil || song[@"dp-info"] != nil) return;
+  NSString* url = [song[@"URL"] isKindOfClass:[NSString class]] ? song[@"URL"] : nil;
+  NSString* host = url.length ? [NSURL URLWithString:url].host.lowercaseString : nil;
+  if (![host isEqualToString:@"iosapps.itunes.apple.com"]) return;
+  NSDictionary* md = [song[@"metadata"] isKindOfClass:[NSDictionary class]] ? song[@"metadata"] : nil;
+  uint64_t itemId = parse_u64_obj(song[@"songId"] ?: md[@"itemId"] ?: md[@"item-id"]);
+  if (itemId == 0) return;
+  NSString* bid = [md[@"softwareVersionBundleId"] isKindOfClass:[NSString class]]
+      ? md[@"softwareVersionBundleId"] : nil;
+  NSArray<NSData*>* sinfs = dd_extract_sinfs_array(song[@"sinfs"]);
+
+  static dispatch_queue_t queue = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    queue = dispatch_queue_create("dev.idroid.authcompat.prefetch", DISPATCH_QUEUE_SERIAL);
+  });
+  dispatch_async(queue, ^{
+    @autoreleasepool {
+      if (!dd_fairplay_available()) return;
+      const int64_t now = monotonic_ms();
+      NSMutableArray<NSString*>* drop = [NSMutableArray array];
+      bool start = true;
+      pthread_mutex_lock(&g_dd_mu);
+      if (!g_dd_fp_prefetched) g_dd_fp_prefetched = [NSMutableDictionary dictionary];
+      for (NSNumber* key in g_dd_fp_prefetched.allKeys) {
+        NSDictionary* entry = g_dd_fp_prefetched[key];
+        bool stale = now - [entry[@"ms"] longLongValue] > kPrefetchMaxAgeMs;
+        bool sameItem = key.unsignedLongLongValue == itemId;
+        if (!stale && sameItem && dd_same_asset(entry[@"url"], url)) {
+          start = false;
+        } else if (stale || sameItem) {
+          [drop addObject:entry[@"id"]];
+          [g_dd_fp_prefetched removeObjectForKey:key];
+        }
+      }
+      if (g_dd_fp_prefetched.count >= kMaxPrefetched) start = false;
+      pthread_mutex_unlock(&g_dd_mu);
+      for (NSString* old in drop) dd_fairplay_remove_asset_id(old);
+      if (!start) return;
+
+      NSString* assetId = dd_fairplay_queue_asset(url, sinfs, itemId, bid);
+      if (!assetId) return;
+      pthread_mutex_lock(&g_dd_mu);
+      g_dd_fp_prefetched[@(itemId)] = @{@"id": assetId, @"url": url, @"ms": @(now)};
+      pthread_mutex_unlock(&g_dd_mu);
+      logf("FairPlay asset prefetch item=%llu id=%s", static_cast<unsigned long long>(itemId),
+           assetId.UTF8String ?: "?");
+    }
+  });
+}
+
+static void dd_fairplay_prefetch(NSDictionary* buyReply) {
+  if (![buyReply isKindOfClass:[NSDictionary class]]) return;
+  NSArray* songs = [buyReply[@"songList"] isKindOfClass:[NSArray class]] ? buyReply[@"songList"] : nil;
+  // appstored takes the apps of a bundle in an order of its own. One fetched ahead of its turn would
+  // only slow down those the App Store shows as downloading.
+  if (songs.count == 1 && [songs[0] isKindOfClass:[NSDictionary class]]) dd_fairplay_prefetch_song(songs[0]);
+}
+
+// The prefetched asset for this download, if it is still good. It is the caller's from here on.
+static NSString* dd_fairplay_take_prefetched(uint64_t itemId, NSString* sourceURL) {
+  pthread_mutex_lock(&g_dd_mu);
+  NSDictionary* entry = g_dd_fp_prefetched[@(itemId)];
+  if (entry) [g_dd_fp_prefetched removeObjectForKey:@(itemId)];
+  pthread_mutex_unlock(&g_dd_mu);
+  if (!entry) return nil;
+  if (monotonic_ms() - [entry[@"ms"] longLongValue] <= kPrefetchMaxAgeMs &&
+      dd_same_asset(entry[@"url"], sourceURL)) {
+    return entry[@"id"];
+  }
+  dd_fairplay_remove_asset_id(entry[@"id"]);
+  return nil;
+}
+
+// Ask the daemon to fetch, inject store SINF(s) if absent, and decrypt the source IPA.
+// It returns when the file is ready to be served (or failed); appstored then downloads
+// that local file itself.
+// Download progress in the App Store.
+//
+// While idroid-fairplayd fetches an app, appstored has not started its own transfer, so the App
+// Store would show nothing. The way in is appstored's observer callback for install progress. It
+// places an app on the ring at 0.6 + 0.4 * progress (downloading is the first 0.6, installing the
+// rest) without a lower bound, so a negative progress lands in the download part. The ASDProgress
+// setters, which appstored calls next, tell ours by that sign and make it a download.
+constexpr double kRingDownload = 0.6;
+constexpr double kRingInstall = 0.4;
+static char kProgressMarkedKey;
+
+static void (*orig_asd_set_install_units)(id, SEL, long long) = nullptr;
+static void hook_asd_set_install_units(id self, SEL _cmd, long long units) {
+  if (units < 0) {
+    objc_setAssociatedObject(self, &kProgressMarkedKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    units = 0;
+  }
+  if (orig_asd_set_install_units) orig_asd_set_install_units(self, _cmd, units);
+}
+
+static void (*orig_asd_set_phase)(id, SEL, long long) = nullptr;
+static void hook_asd_set_phase(id self, SEL _cmd, long long phase) {
+  constexpr long long kDownloading = 2, kInstalling = 4;
+  if (phase == kInstalling && objc_getAssociatedObject(self, &kProgressMarkedKey)) {
+    objc_setAssociatedObject(self, &kProgressMarkedKey, nil, OBJC_ASSOCIATION_RETAIN);
+    phase = kDownloading;
+  }
+  if (orig_asd_set_phase) orig_asd_set_phase(self, _cmd, phase);
+}
+
+static void dd_show_download_progress(NSString* bid, double fraction) {
+  if (bid.length == 0 || !orig_asd_set_install_units || !orig_asd_set_phase) return;
+  static id observer = nil;
+  static dispatch_once_t once;
+  SEL sel = sel_registerName("coordinator:didUpdateProgress:forPhase:overallProgress:");
+  dispatch_once(&once, ^{
+    // The callback uses nothing of the observer itself, and init would register a second one.
+    Class cls = objc_getClass("AppInstallObserver");
+    if (cls && class_getInstanceMethod(cls, sel)) observer = [cls alloc];
+    logf("download progress %s", observer ? "on" : "unavailable");
+  });
+  if (!observer) return;
+  IDroidProgressCoordinator* coordinator = [[IDroidProgressCoordinator alloc] init];
+  coordinator.bundleID = bid;
+  coordinator.uniqueIdentifier = [NSUUID UUID];
+  // Short of the end, where the progress would no longer be negative.
+  const double shown = std::min(std::max(fraction, 0.0), 0.99) * kRingDownload;
+  const double value = (shown - kRingDownload) / kRingInstall;
+  constexpr unsigned long long kPhaseInstalling = 1;  // IXCoordinatorProgressPhaseInstalling
+  // appstored takes a percentage here.
+  ((void (*)(id, SEL, id, double, unsigned long long, double))objc_msgSend)(
+      observer, sel, coordinator, value * 100.0, kPhaseInstalling, 0.0);
+}
+
+// Download progress on the Home Screen.
+//
+// installcoordinationd computes the icon's progress from the coordinator's app asset promise, which
+// appstored only sets once its own transfer starts. Until then a stand-in promise carries the
+// daemon's progress. appstored's promise then supersedes it: installcoordinationd detaches the old
+// one before cancelling it, so the install goes on. The stand-in never completes, which is what
+// would start an install. appstored uses an empty promise of this kind itself ("fake-promise").
+static char kHomePromiseKey;
+
+static id<IDroidZipPromise> dd_start_home_progress(id dlTask, uint64_t total) {
+  constexpr unsigned long long kClientAppStore = 1;  // IXClientAppStore
+  id coordinator = dlTask ? get_ivar_obj(dlTask, "_coordinator") : nil;
+  Class cls = objc_getClass("IXPromisedStreamingZipTransfer");
+  if (!cls || ![coordinator respondsToSelector:@selector(hasAppAssetPromise)] ||
+      ![coordinator respondsToSelector:@selector(setAppAssetPromise:error:)] ||
+      ![cls instancesRespondToSelector:@selector(setPercentComplete:)] ||
+      ![cls instancesRespondToSelector:@selector(initWithName:client:streamingZipOptions:archiveSize:diskSpaceNeeded:)]) {
+    logf("home screen progress unavailable");
+    return nil;
+  }
+  // One from an earlier attempt may hold data already: leave it alone.
+  if ([(id<IDroidInstallCoordinator>)coordinator hasAppAssetPromise]) return nil;
+  id<IDroidZipPromise> promise = [(id<IDroidZipPromise>)[cls alloc] initWithName:@"iAuth download"
+                                                                          client:kClientAppStore
+                                                             streamingZipOptions:@{}
+                                                                     archiveSize:total
+                                                                 diskSpaceNeeded:0];
+  if (!promise) return nil;
+  NSError* error = nil;
+  if (![(id<IDroidInstallCoordinator>)coordinator setAppAssetPromise:promise error:&error]) {
+    logf("home screen progress refused err=%s:%ld", error.domain.UTF8String ?: "nil",
+         static_cast<long>(error.code));
+    return nil;
+  }
+  // Kept until the task is done, by when appstored has set its own.
+  objc_setAssociatedObject(dlTask, &kHomePromiseKey, promise, OBJC_ASSOCIATION_RETAIN);
+  return promise;
+}
+
+// appstored's own transfer, from the daemon, only takes a moment. Its progress would throw the
+// ring back to zero, so it is not reported. Refcounted per active task so future real transfers
+// of the same size are not permanently muted if authorization is erased.
+static std::unordered_map<long long, int> g_dd_local_size_counts;  // guarded by g_dd_mu
+static char kMutedSizeKey;
+
+static void dd_unmute_local_transfer(id dlTask) {
+  if (!dlTask) return;
+  NSNumber* prev = objc_getAssociatedObject(dlTask, &kMutedSizeKey);
+  if (!prev) return;
+  objc_setAssociatedObject(dlTask, &kMutedSizeKey, nil, OBJC_ASSOCIATION_RETAIN);
+  const long long sz = prev.longLongValue;
+  pthread_mutex_lock(&g_dd_mu);
+  auto it = g_dd_local_size_counts.find(sz);
+  if (it != g_dd_local_size_counts.end()) {
+    if (--it->second <= 0) g_dd_local_size_counts.erase(it);
+  }
+  pthread_mutex_unlock(&g_dd_mu);
+}
+
+static void dd_mute_local_transfer(id dlTask, uint64_t size) {
+  if (!orig_asd_set_install_units || !orig_asd_set_phase || !dlTask || size == 0) return;
+  dd_unmute_local_transfer(dlTask);
+  const long long sz = static_cast<long long>(size);
+  pthread_mutex_lock(&g_dd_mu);
+  g_dd_local_size_counts[sz]++;
+  pthread_mutex_unlock(&g_dd_mu);
+  objc_setAssociatedObject(dlTask, &kMutedSizeKey, @(sz), OBJC_ASSOCIATION_RETAIN);
+}
+
+typedef void (^AssetProgressBlock)(long started, long long received, long long total);
+static void (*orig_asset_set_progress)(id, SEL, id) = nullptr;
+static void hook_asset_set_progress(id self, SEL _cmd, id block) {
+  if (block && orig_asset_set_progress) {
+    AssetProgressBlock report = [(AssetProgressBlock)block copy];
+    AssetProgressBlock filtered = ^(long started, long long received, long long total) {
+      pthread_mutex_lock(&g_dd_mu);
+      auto it = g_dd_local_size_counts.find(total);
+      bool local = (it != g_dd_local_size_counts.end() && it->second > 0);
+      pthread_mutex_unlock(&g_dd_mu);
+      if (!local) report(started, received, total);
+    };
+    orig_asset_set_progress(self, _cmd, filtered);
+    return;
+  }
+  if (orig_asset_set_progress) orig_asset_set_progress(self, _cmd, block);
+}
+
+static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NSData*>* sinfs,
+                                      uint64_t itemId, NSString* bid,
+                                      NSString* __autoreleasing* outURL, uint64_t* outSize,
+                                      bool* outPlaintextVerified, bool* outPassthrough) {
+  if (!sourceURL.length) return false;
+  NSString* assetId = dd_fairplay_take_prefetched(itemId, sourceURL);
+  bool prefetched = assetId != nil;
+  if (!assetId) assetId = dd_fairplay_queue_asset(sourceURL, sinfs, itemId, bid);
+  if (!assetId) return false;
   NSString* statusPath = [NSString stringWithFormat:@"/v1/fairplay/asset/status?id=%@", assetId];
-  const int64_t deadline = monotonic_ms() + 15LL * 60LL * 1000LL;
+  // A prefetch that went wrong must not cost the download its own attempt.
+  auto requeue = [&]() -> bool {
+    if (!prefetched) return false;
+    prefetched = false;
+    dd_fairplay_remove_asset_id(assetId);
+    NSString* fresh = dd_fairplay_queue_asset(sourceURL, sinfs, itemId, bid);
+    if (!fresh) return false;
+    assetId = fresh;
+    statusPath = [NSString stringWithFormat:@"/v1/fairplay/asset/status?id=%@", assetId];
+    return true;
+  };
+  // Counts from the last data to arrive: a large app may take longer than this, above all next to
+  // others. The daemon ends a download that takes an hour.
+  constexpr int64_t kStalledMs = 15LL * 60LL * 1000LL;
+  int64_t deadline = monotonic_ms() + kStalledMs;
+  uint64_t arrived = 0;
+  int shown = -1;  // percent last shown
+  id<IDroidZipPromise> homePromise = nil;
   for (;;) {
     if (dlTask && [dlTask respondsToSelector:@selector(isCancelled)] &&
         ((BOOL (*)(id, SEL))objc_msgSend)(dlTask, sel_registerName("isCancelled"))) {
@@ -4106,6 +4850,7 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
     if (!local_http_port(kFairplayPort, "GET", statusPath.UTF8String, nullptr, nullptr, 0, &sst, sr) ||
         sst != 200 || sr.empty()) {
       logf("FairPlay asset status failed item=%llu status=%d", static_cast<unsigned long long>(itemId), sst);
+      if (requeue()) continue;
       return false;
     }
     NSData* sd = [NSData dataWithBytes:sr.data() length:sr.size()];
@@ -4117,7 +4862,12 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
       dd_fairplay_track_asset(itemId, bid, assetId);
       if (outURL) *outURL = [NSString stringWithFormat:@"http://127.0.0.1:%u/v1/fairplay/asset/%@",
                                                         kFairplayPort, assetId];
-      if (outSize) *outSize = parse_u64_obj(dict[@"bytes"]);
+      const uint64_t size = parse_u64_obj(dict[@"bytes"]);
+      if (shown >= 0) {
+        dd_show_download_progress(bid, 1.0);
+        dd_mute_local_transfer(dlTask, size);
+      }
+      if (outSize) *outSize = size;
       if (outPlaintextVerified) *outPlaintextVerified = [dict[@"plaintext_verified"] boolValue];
       if (outPassthrough) *outPassthrough = [dict[@"passthrough"] boolValue];
       return true;
@@ -4126,8 +4876,25 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
       NSString* err = [dict[@"error"] isKindOfClass:[NSString class]] ? dict[@"error"] : @"unknown";
       logf("FairPlay asset failed item=%llu error=%s", static_cast<unsigned long long>(itemId),
            err.UTF8String ?: "?");
+      if (requeue()) continue;
       dd_fairplay_remove_asset_id(assetId);
       return false;
+    }
+    const uint64_t total = parse_u64_obj(dict[@"source_total"]);
+    if (total > 0) {
+      const uint64_t received = std::min(parse_u64_obj(dict[@"source_received"]), total);
+      if (received != arrived) {
+        arrived = received;
+        deadline = monotonic_ms() + kStalledMs;
+      }
+      const int percent = static_cast<int>(received * 100 / total);
+      if (percent != shown) {
+        if (shown < 0) homePromise = dd_start_home_progress(dlTask, total);
+        shown = percent;
+        const double fraction = static_cast<double>(received) / static_cast<double>(total);
+        dd_show_download_progress(bid, fraction);
+        [homePromise setPercentComplete:std::min(fraction, 0.99)];
+      }
     }
     usleep(200000);
   }
@@ -4187,7 +4954,7 @@ static BOOL dd_rewrite_package_asset(id pkg, id pprops, NSString* urlStr, uint64
 
 static void (*orig_app_dl_main)(id, SEL, id) = nullptr;
 static __thread int t_in_app_dl = 0;
-static void hook_app_dl_main(id self, SEL _cmd, id handler) {
+static void dd_prepare_app_download(id self) {
   if (g_is_appstored && t_in_app_dl == 0 && self != nil) {
     t_in_app_dl++;
     @autoreleasepool {
@@ -4311,7 +5078,88 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
     }
     t_in_app_dl--;
   }
-  if (orig_app_dl_main) orig_app_dl_main(self, _cmd, handler);
+}
+
+// appstored starts and installs every app on one operation queue that runs a single task at a time.
+// Waiting there for idroid-fairplayd would hold up apps that are ready, so the queue gets an extra
+// slot for each waiting download, and the download itself starts in the regular one.
+static void dd_add_waiting_download(NSOperationQueue* queue, NSInteger change) {
+  if (!queue) return;
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  struct QueueSlots {
+    NSInteger waiting = 0;
+    NSInteger regular = 1;
+  };
+  static std::unordered_map<uintptr_t, QueueSlots> slotsByQueue;
+  const uintptr_t key = reinterpret_cast<uintptr_t>((__bridge const void*)queue);
+  pthread_mutex_lock(&mu);
+  auto& st = slotsByQueue[key];
+  if (st.waiting == 0 && change > 0) {
+    st.regular = std::max<NSInteger>(1, queue.maxConcurrentOperationCount);
+  }
+  st.waiting = std::max<NSInteger>(0, st.waiting + change);
+  queue.maxConcurrentOperationCount = st.regular + st.waiting;
+  if (st.waiting == 0) slotsByQueue.erase(key);
+  pthread_mutex_unlock(&mu);
+}
+
+static void hook_app_dl_main(id self, SEL _cmd, id handler) {
+  if (!orig_app_dl_main) return;
+  NSOperationQueue* queue = NSOperationQueue.currentQueue;
+  if (!g_is_appstored || !self || !handler || !queue || queue == NSOperationQueue.mainQueue ||
+      queue.maxConcurrentOperationCount < 1) {
+    dd_prepare_app_download(self);
+    if (handler) {
+      void (^finish)(NSError*) = [handler copy];
+      orig_app_dl_main(self, _cmd, ^(NSError* error) {
+        dd_unmute_local_transfer(self);
+        finish(error);
+      });
+    } else {
+      orig_app_dl_main(self, _cmd, handler);
+      dd_unmute_local_transfer(self);
+    }
+    return;
+  }
+  static dispatch_semaphore_t preparing = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ preparing = dispatch_semaphore_create(kMaxPreparing); });
+
+  void (^finish)(NSError*) = [handler copy];
+  dd_add_waiting_download(queue, 1);
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    dispatch_semaphore_wait(preparing, DISPATCH_TIME_FOREVER);
+    dd_prepare_app_download(self);
+    dispatch_semaphore_signal(preparing);
+
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto finished = std::make_shared<std::atomic<bool>>(false);
+    void (^download)() = ^{
+      if (started->exchange(true, std::memory_order_acq_rel)) return;
+      dispatch_semaphore_t done = dispatch_semaphore_create(0);
+      orig_app_dl_main(self, _cmd, ^(NSError* error) {
+        if (!finished->exchange(true, std::memory_order_acq_rel)) {
+          dd_unmute_local_transfer(self);
+          dd_add_waiting_download(queue, -1);
+          finish(error);
+          dispatch_semaphore_signal(done);
+        }
+      });
+      dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    };
+    NSBlockOperation* turn = [NSBlockOperation blockOperationWithBlock:^{
+      download();
+    }];
+    if ([self isKindOfClass:[NSOperation class]]) {
+      turn.queuePriority = ((NSOperation*)self).queuePriority;
+      turn.qualityOfService = ((NSOperation*)self).qualityOfService;
+    }
+    // Cancelled before its turn: the task still has to finish.
+    turn.completionBlock = ^{
+      download();
+    };
+    [queue addOperation:turn];
+  });
 }
 
 static void (*orig_app_inst_main)(id, SEL) = nullptr;
@@ -4898,8 +5746,14 @@ static void hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp,
              actHdr ? actHdr.UTF8String : "none", actDataLen,
              retryAfter ? retryAfter.UTF8String : "none",
              custMsg ? custMsg.UTF8String : "none",
-             dlgTitle ? dlgTitle.UTF8String : "none",
+             dlgTitle ? without_buy_account_name(dlgTitle).UTF8String : "none",
              errDom.UTF8String ?: "nil", errCode, errHttp, errDesc.UTF8String ?: "nil");
+      }
+      if (cfgAuthCopy.length > 0 && store_auth_was_throttled(error)) {
+        // The Configurator channel signs in elsewhere and may still be open. appstored waits for this
+        // session (wait_for_configurator_session) to finish the purchase that asked for the password.
+        logf("StoreAuth throttled: starting the Configurator session with this sign-in");
+        schedule_configurator_bootstrap(cfgAuthCopy, nil);
       }
       if (cfgAuthCopy.length > 0 && !error && result &&
           [result respondsToSelector:@selector(response)] &&
@@ -6022,6 +6876,9 @@ void install_all_hooks() {
         added += hook_method("FailPurchaseTask", "main", false, (IMP)hook_fail_purchase_main, (IMP*)&orig_fail_purchase_main);
         added += hook_method("PurchaseImportTask", "main", false, (IMP)hook_import_purchase_main, (IMP*)&orig_import_purchase_main);
         added += hook_method("AppInstallDownloadTask", "mainWithCompletionHandler:", false, (IMP)hook_app_dl_main, (IMP*)&orig_app_dl_main);
+        added += hook_method("ASDProgress", "setInstallCompletedUnitCount:", false, (IMP)hook_asd_set_install_units, (IMP*)&orig_asd_set_install_units);
+        added += hook_method("ASDProgress", "setPhase:", false, (IMP)hook_asd_set_phase, (IMP*)&orig_asd_set_phase);
+        added += hook_method("_TtC9appstored12AssetPromise", "setProgress:", false, (IMP)hook_asset_set_progress, (IMP*)&orig_asset_set_progress);
         added += hook_method("AppInstallInstallTask", "main", false, (IMP)hook_app_inst_main, (IMP*)&orig_app_inst_main);
       }
       added += hook_method("ISAMSBagShim", "arrayForKey:", false, (IMP)hook_shim_arrayForKey, (IMP*)&orig_shim_arrayForKey);
