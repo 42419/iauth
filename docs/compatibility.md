@@ -80,8 +80,11 @@ This document explains the technical mechanisms `dev.idroid.ext.appleauth` uses 
   `SC_Info/*.sinf` when absent, decrypts offline, and `AuthCompat.dylib` points `package_url` at the daemon's
   loopback asset (releasing it once `AppInstallInstallTask` starts).
   `appstored` still performs its normal local download and `installd` install. Both the normal `dp=0` source URL
-  and the Configurator `dp>0` asset path are handled. The old path is left byte-for-byte unchanged when no
-  authorization is imported, when it does not match this IPA, or when decryption fails.
+  and the Configurator `dp>0` asset path are handled. Transient CDN download errors (such as `-1005` connection drops)
+  are retried up to 3 times (using `NSURLSession` resume data when available), and if the CDN download still fails while
+  an authorization is imported, `AppInstallDownloadTask` fails cleanly instead of silently installing an unlaunchable
+  encrypted IPA. The old path is left byte-for-byte unchanged when no authorization is imported or when the authorization
+  does not match this IPA.
 - That work already starts when `buyProduct` answers, for one app at a time and not for bundles: `appstored` gets to an app only
   about ten seconds after its purchase, and one app after another. The `AppInstallDownloadTask` then picks up the
   running or finished job, or starts its own if that one failed, expired or is older than ten minutes.

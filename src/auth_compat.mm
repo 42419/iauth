@@ -4806,7 +4806,9 @@ static void hook_asset_set_progress(id self, SEL _cmd, id block) {
 static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NSData*>* sinfs,
                                       uint64_t itemId, NSString* bid,
                                       NSString* __autoreleasing* outURL, uint64_t* outSize,
-                                      bool* outPlaintextVerified, bool* outPassthrough) {
+                                      bool* outPlaintextVerified, bool* outPassthrough,
+                                      NSString* __autoreleasing* outError) {
+  if (outError) *outError = nil;
   if (!sourceURL.length) return false;
   NSString* assetId = dd_fairplay_take_prefetched(itemId, sourceURL);
   bool prefetched = assetId != nil;
@@ -4837,12 +4839,14 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
       logf("FairPlay asset cancelled item=%llu id=%s", static_cast<unsigned long long>(itemId),
            assetId.UTF8String ?: "?");
       dd_fairplay_remove_asset_id(assetId);
+      if (outError) *outError = @"cancelled";
       return false;
     }
     if (monotonic_ms() >= deadline) {
       logf("FairPlay asset timeout item=%llu id=%s", static_cast<unsigned long long>(itemId),
            assetId.UTF8String ?: "?");
       dd_fairplay_remove_asset_id(assetId);
+      if (outError) *outError = @"timeout";
       return false;
     }
     int sst = 0;
@@ -4851,6 +4855,7 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
         sst != 200 || sr.empty()) {
       logf("FairPlay asset status failed item=%llu status=%d", static_cast<unsigned long long>(itemId), sst);
       if (requeue()) continue;
+      if (outError) *outError = [NSString stringWithFormat:@"status HTTP %d", sst];
       return false;
     }
     NSData* sd = [NSData dataWithBytes:sr.data() length:sr.size()];
@@ -4878,6 +4883,7 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
            err.UTF8String ?: "?");
       if (requeue()) continue;
       dd_fairplay_remove_asset_id(assetId);
+      if (outError) *outError = err;
       return false;
     }
     const uint64_t total = parse_u64_obj(dict[@"source_total"]);
@@ -4952,9 +4958,21 @@ static BOOL dd_rewrite_package_asset(id pkg, id pprops, NSString* urlStr, uint64
   return YES;
 }
 
+// When a FairPlay authorization is imported, a CDN/network failure in idroid-fairplayd must not
+// silently fall back to installing the still-encrypted App Store IPA (which crashes on launch with
+// errno 80). Authorization mismatches keep the original fallback path.
+static bool dd_is_abortable_fairplay_error(NSString* err) {
+  if (![err isKindOfClass:[NSString class]] || err.length == 0) return false;
+  return [err hasPrefix:@"download:"] ||
+         [err isEqualToString:@"timeout"] ||
+         [err isEqualToString:@"downloaded IPA is empty"] ||
+         [err hasPrefix:@"status HTTP "];
+}
+
 static void (*orig_app_dl_main)(id, SEL, id) = nullptr;
 static __thread int t_in_app_dl = 0;
-static void dd_prepare_app_download(id self) {
+static NSError* dd_prepare_app_download(id self) {
+  NSError* abortError = nil;
   if (g_is_appstored && t_in_app_dl == 0 && self != nil) {
     t_in_app_dl++;
     @autoreleasepool {
@@ -5044,10 +5062,11 @@ static void dd_prepare_app_download(id self) {
             }
           }
           NSString* localURL = nil;
+          NSString* fpErr = nil;
           uint64_t newSize = 0;
           bool verified = false, passthrough = false;
           if (dd_fairplay_prepare_asset(self, asset.url, sinfsToSend, itemId, bid,
-                                        &localURL, &newSize, &verified, &passthrough)) {
+                                        &localURL, &newSize, &verified, &passthrough, &fpErr)) {
             if (dd_rewrite_package_asset(pkg, pprops, localURL, newSize, asset.uncompressedSize,
                                          nil, 0, asset.sinf, itemId, bid)) {
               fairplayDone = true;
@@ -5057,13 +5076,25 @@ static void dd_prepare_app_download(id self) {
                    static_cast<unsigned long>(sinfsToSend.count),
                    verified ? 1 : 0, passthrough ? 1 : 0);
             }
+          } else if (dd_is_abortable_fairplay_error(fpErr)) {
+            objc_setAssociatedObject(self, &kHomePromiseKey, nil, OBJC_ASSOCIATION_RETAIN);
+            logf("FairPlay asset download failed item=%llu (%s); aborting install instead of installing encrypted IPA",
+                 static_cast<unsigned long long>(itemId), fpErr.UTF8String ?: "?");
+            NSInteger code = [fpErr isEqualToString:@"timeout"]
+                ? NSURLErrorTimedOut : NSURLErrorNetworkConnectionLost;
+            abortError = [NSError errorWithDomain:NSURLErrorDomain
+                                             code:code
+                                         userInfo:@{
+                                           NSLocalizedDescriptionKey: [NSString stringWithFormat:
+                                               @"iAuth FairPlay download failed (%@)", fpErr ?: @"unknown"]
+                                         }];
           } else {
-            logf("FairPlay asset unavailable item=%llu; keeping the original download path",
-                 static_cast<unsigned long long>(itemId));
+            logf("FairPlay asset unavailable item=%llu (%s); keeping the original download path",
+                 static_cast<unsigned long long>(itemId), fpErr.UTF8String ?: "none");
           }
         }
 
-        if (!fairplayDone && dpLen > 0 && haveAsset) {
+        if (!abortError && !fairplayDone && dpLen > 0 && haveAsset) {
           if (dd_rewrite_package_asset(pkg, pprops, asset.url, asset.fileSize, asset.uncompressedSize,
                                        asset.chunkHashes, asset.chunkSize, asset.sinf, itemId, bid)) {
             logf("PlaintextIPA rewrite OK src=%s item=%llu bytes=%llu chunks=%lu sinf=%lu host=%s",
@@ -5078,6 +5109,7 @@ static void dd_prepare_app_download(id self) {
     }
     t_in_app_dl--;
   }
+  return abortError;
 }
 
 // appstored starts and installs every app on one operation queue that runs a single task at a time.
@@ -5108,7 +5140,13 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
   NSOperationQueue* queue = NSOperationQueue.currentQueue;
   if (!g_is_appstored || !self || !handler || !queue || queue == NSOperationQueue.mainQueue ||
       queue.maxConcurrentOperationCount < 1) {
-    dd_prepare_app_download(self);
+    NSError* abortError = dd_prepare_app_download(self);
+    if (abortError && handler) {
+      dd_unmute_local_transfer(self);
+      void (^finish)(NSError*) = [handler copy];
+      finish(abortError);
+      return;
+    }
     if (handler) {
       void (^finish)(NSError*) = [handler copy];
       orig_app_dl_main(self, _cmd, ^(NSError* error) {
@@ -5129,13 +5167,21 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
   dd_add_waiting_download(queue, 1);
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     dispatch_semaphore_wait(preparing, DISPATCH_TIME_FOREVER);
-    dd_prepare_app_download(self);
+    NSError* abortError = dd_prepare_app_download(self);
     dispatch_semaphore_signal(preparing);
 
     auto started = std::make_shared<std::atomic<bool>>(false);
     auto finished = std::make_shared<std::atomic<bool>>(false);
     void (^download)() = ^{
       if (started->exchange(true, std::memory_order_acq_rel)) return;
+      if (abortError) {
+        if (!finished->exchange(true, std::memory_order_acq_rel)) {
+          dd_unmute_local_transfer(self);
+          dd_add_waiting_download(queue, -1);
+          finish(abortError);
+        }
+        return;
+      }
       dispatch_semaphore_t done = dispatch_semaphore_create(0);
       orig_app_dl_main(self, _cmd, ^(NSError* error) {
         if (!finished->exchange(true, std::memory_order_acq_rel)) {
