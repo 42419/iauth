@@ -10,6 +10,7 @@
 - (void)setDelegate:(id)delegate;
 - (void)setAdditionalHeaders:(NSDictionary *)headers;
 - (void)presentFromViewController:(UIViewController *)controller modal:(BOOL)modal;
+- (void)_cleanUpAndDismissWithSuccess:(BOOL)success agreeURL:(id)url serverInfo:(id)info;
 @end
 
 @interface NSObject (TermsAccounts)
@@ -20,6 +21,7 @@
 @end
 
 static NSString *gAuth;
+static NSDictionary *gHeaders;
 static AAUIGenericTermsRemoteUI *gTerms;
 static id gDelegate;
 
@@ -78,7 +80,7 @@ static void showTerms(void) {
         if (!ui || !top) { note([NSString stringWithFormat:@"cannot present ui=%d top=%d", ui != nil, top != nil]); return; }
         if (!gDelegate) gDelegate = [AATermsDelegate new];
         [ui setDelegate:gDelegate];
-        [ui setAdditionalHeaders:@{@"Authorization": auth}];
+        [ui setAdditionalHeaders:gHeaders];
         gTerms = ui;
         note([NSString stringWithFormat:@"presenting terms from %@", NSStringFromClass(top.class)]);
         [ui presentFromViewController:top modal:YES];
@@ -106,8 +108,18 @@ static void showTerms(void) {
     %orig;
 }
 - (void)_renewCredentialsWithCompletion:(id)completion {
-    note(@"server rejected credential, renewing");
+    // Never retry: repeated failed authentication can get the account flagged.
+    note(@"server rejected credential, giving up");
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self _cleanUpAndDismissWithSuccess:NO agreeURL:nil serverInfo:nil];
+        gTerms = nil;
+    });
+}
+- (void)_addHeadersToRequest:(NSMutableURLRequest *)request {
     %orig;
+    [gHeaders enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, BOOL *stop) {
+        [request setValue:value forHTTPHeaderField:key];
+    }];
 }
 - (void)_displayConnectionErrorAndDismiss {
     note(@"connection error");
@@ -124,10 +136,20 @@ static void showTerms(void) {
     NSURLRequest *request = [(NSURLSessionTask *)self currentRequest];
     if ([request.URL.path hasSuffix:@"/setup/signin/v2/login"]) {
         NSString *auth = [request valueForHTTPHeaderField:@"Authorization"];
-        if (auth) gAuth = [auth copy];
+        if (auth) {
+            gAuth = [auth copy];
+            // Device headers Apple saw on the sign-in request, minus the ones describing its body.
+            NSMutableDictionary *headers = [request.allHTTPHeaderFields mutableCopy];
+            for (NSString *key in headers.allKeys) {
+                if ([@[@"content-type", @"content-length", @"accept", @"host"] containsObject:key.lowercaseString])
+                    [headers removeObjectForKey:key];
+            }
+            gHeaders = [headers copy];
+        }
         note([NSString stringWithFormat:@"saw sign-in request, credential=%d", auth != nil]);
     } else if (gTerms && request.URL.host) {
-        note([NSString stringWithFormat:@"request %@%@", request.URL.host, request.URL.path]);
+        note([NSString stringWithFormat:@"request %@%@ headers=%@", request.URL.host, request.URL.path,
+              [request.allHTTPHeaderFields.allKeys componentsJoinedByString:@","]]);
     }
     %orig;
 }
@@ -147,5 +169,5 @@ static void showTerms(void) {
 %ctor {
     dlopen("/System/Library/PrivateFrameworks/AppleAccountUI.framework/AppleAccountUI", RTLD_NOW);
     %init;
-    note(@"loaded 0.0.3");
+    note(@"loaded 0.0.4");
 }
