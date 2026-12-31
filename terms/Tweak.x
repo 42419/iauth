@@ -87,6 +87,38 @@ static void showTerms(void) {
     }
 }
 
+%hook AAUIGenericTermsRemoteUI
+- (void)_loadRequestPreferringPassword:(BOOL)preferPassword {
+    note([NSString stringWithFormat:@"load request preferPassword=%d (forcing 1)", preferPassword]);
+    %orig(YES);
+}
+- (void)remoteUIController:(id)controller shouldLoadRequest:(NSURLRequest *)request redirectResponse:(id)redirect withCompletionHandler:(id)completion {
+    note([NSString stringWithFormat:@"should load %@%@ auth=%d", request.URL.host, request.URL.path,
+          [request valueForHTTPHeaderField:@"Authorization"] != nil]);
+    %orig;
+}
+- (void)remoteUIController:(id)controller didReceiveObjectModel:(id)model actionSignal:(NSUInteger *)signal {
+    note(@"received page");
+    %orig;
+}
+- (void)remoteUIController:(id)controller didPresentObjectModel:(id)model modally:(BOOL)modally {
+    note(@"page presented");
+    %orig;
+}
+- (void)_renewCredentialsWithCompletion:(id)completion {
+    note(@"server rejected credential, renewing");
+    %orig;
+}
+- (void)_displayConnectionErrorAndDismiss {
+    note(@"connection error");
+    %orig;
+}
+- (void)_cleanUpAndDismissWithSuccess:(BOOL)success agreeURL:(id)url serverInfo:(id)info {
+    note([NSString stringWithFormat:@"dismiss success=%d", success]);
+    %orig;
+}
+%end
+
 %hook __NSCFLocalSessionTask
 - (void)resume {
     NSURLRequest *request = [(NSURLSessionTask *)self currentRequest];
@@ -94,6 +126,8 @@ static void showTerms(void) {
         NSString *auth = [request valueForHTTPHeaderField:@"Authorization"];
         if (auth) gAuth = [auth copy];
         note([NSString stringWithFormat:@"saw sign-in request, credential=%d", auth != nil]);
+    } else if (gTerms && request.URL.host) {
+        note([NSString stringWithFormat:@"request %@%@", request.URL.host, request.URL.path]);
     }
     %orig;
 }
@@ -113,5 +147,5 @@ static void showTerms(void) {
 %ctor {
     dlopen("/System/Library/PrivateFrameworks/AppleAccountUI.framework/AppleAccountUI", RTLD_NOW);
     %init;
-    note(@"loaded 0.0.2");
+    note(@"loaded 0.0.3");
 }
