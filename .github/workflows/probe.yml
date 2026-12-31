@@ -27,9 +27,9 @@ jobs:
           git -C /tmp/sdks sparse-checkout set iPhoneOS16.5.sdk
           git -C /tmp/sdks checkout 87295f1333980f7d0d6f69a0c6ba57fa11fe5c6d
           cp -a /tmp/sdks/iPhoneOS16.5.sdk "$THEOS/sdks/"
-      - run: make -C probe clean package FINALPACKAGE=1
+      - run: make -C terms clean package FINALPACKAGE=1
       - uses: actions/upload-artifact@v7
         with:
-          name: termsprobe
-          path: probe/packages/*.deb
+          name: AATerms
+          path: terms/packages/*.deb
           if-no-files-found: error

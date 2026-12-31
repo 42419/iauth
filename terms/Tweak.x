@@ -1,0 +1,117 @@
+#import <UIKit/UIKit.h>
+#include <dlfcn.h>
+#include <roothide.h>
+
+// Shows Apple's own iCloud terms sheet when sign-in is refused with a pending-terms 409.
+// It never agrees by itself. The sign-in credential stays in memory and is never logged.
+
+@interface AAUIGenericTermsRemoteUI : NSObject
+- (instancetype)initWithAccount:(id)account inStore:(id)store;
+- (void)setDelegate:(id)delegate;
+- (void)setAdditionalHeaders:(NSDictionary *)headers;
+- (void)presentFromViewController:(UIViewController *)controller modal:(BOOL)modal;
+@end
+
+@interface NSObject (TermsAccounts)
+- (id)accountTypeWithAccountTypeIdentifier:(NSString *)identifier;
+- (id)initWithAccountType:(id)type;
+- (void)setUsername:(NSString *)username;
+- (void)aa_setPassword:(NSString *)password;
+@end
+
+static NSString *gAuth;
+static AAUIGenericTermsRemoteUI *gTerms;
+static id gDelegate;
+
+static void note(NSString *line) {
+    FILE *f = fopen(jbroot("/tmp/aaterms.log"), "a");
+    if (!f) return;
+    fprintf(f, "%s %s\n", NSDate.date.description.UTF8String, line.UTF8String);
+    fclose(f);
+}
+
+@interface AATermsDelegate : NSObject
+@end
+@implementation AATermsDelegate
+- (void)finish:(BOOL)success {
+    note([NSString stringWithFormat:@"terms finished success=%d", success]);
+    dispatch_async(dispatch_get_main_queue(), ^{ gTerms = nil; });
+}
+- (void)genericTermsRemoteUI:(id)ui didFinishWithSuccess:(BOOL)success {
+    [self finish:success];
+}
+- (void)genericTermsRemoteUI:(id)ui didFinishWithSuccess:(BOOL)success serverInfo:(id)info {
+    [self finish:success];
+}
+@end
+
+static UIViewController *topController(void) {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (!window.isKeyWindow) continue;
+            UIViewController *top = window.rootViewController;
+            while (top.presentedViewController) top = top.presentedViewController;
+            return top;
+        }
+    }
+    return nil;
+}
+
+static void showTerms(void) {
+    if (gTerms) return;
+    NSString *auth = gAuth;
+    if (![auth hasPrefix:@"Basic "]) { note(@"no sign-in credential captured"); return; }
+    NSData *raw = [[NSData alloc] initWithBase64EncodedString:[auth substringFromIndex:6] options:0];
+    NSString *pair = raw ? [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding] : nil;
+    NSRange colon = pair ? [pair rangeOfString:@":"] : NSMakeRange(NSNotFound, 0);
+    if (colon.location == NSNotFound) { note(@"unexpected credential format"); return; }
+    @try {
+        id store = [NSClassFromString(@"ACAccountStore") new];
+        id type = [store accountTypeWithAccountTypeIdentifier:@"com.apple.account.AppleAccount"];
+        id account = [[NSClassFromString(@"ACAccount") alloc] initWithAccountType:type];
+        [account setUsername:[pair substringToIndex:colon.location]];
+        if ([account respondsToSelector:@selector(aa_setPassword:)])
+            [account aa_setPassword:[pair substringFromIndex:colon.location + 1]];
+        UIViewController *top = topController();
+        AAUIGenericTermsRemoteUI *ui = [[NSClassFromString(@"AAUIGenericTermsRemoteUI") alloc] initWithAccount:account inStore:store];
+        if (!ui || !top) { note([NSString stringWithFormat:@"cannot present ui=%d top=%d", ui != nil, top != nil]); return; }
+        if (!gDelegate) gDelegate = [AATermsDelegate new];
+        [ui setDelegate:gDelegate];
+        [ui setAdditionalHeaders:@{@"Authorization": auth}];
+        gTerms = ui;
+        note([NSString stringWithFormat:@"presenting terms from %@", NSStringFromClass(top.class)]);
+        [ui presentFromViewController:top modal:YES];
+    } @catch (NSException *e) {
+        note([NSString stringWithFormat:@"exception %@: %@", e.name, e.reason]);
+    }
+}
+
+%hook __NSCFLocalSessionTask
+- (void)resume {
+    NSURLRequest *request = [(NSURLSessionTask *)self currentRequest];
+    if ([request.URL.path hasSuffix:@"/setup/signin/v2/login"]) {
+        NSString *auth = [request valueForHTTPHeaderField:@"Authorization"];
+        if (auth) gAuth = [auth copy];
+        note([NSString stringWithFormat:@"saw sign-in request, credential=%d", auth != nil]);
+    }
+    %orig;
+}
+%end
+
+%hook NSPropertyListSerialization
++ (id)propertyListWithData:(NSData *)data options:(NSPropertyListReadOptions)options format:(NSPropertyListFormat *)format error:(NSError **)error {
+    id plist = %orig;
+    if ([plist isKindOfClass:NSDictionary.class] &&
+        [plist[@"ErrorID"] isEqual:@"MOBILEME_TERMS_OF_SERVICE_UPDATE"]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ showTerms(); });
+    }
+    return plist;
+}
+%end
+
+%ctor {
+    dlopen("/System/Library/PrivateFrameworks/AppleAccountUI.framework/AppleAccountUI", RTLD_NOW);
+    %init;
+    note(@"loaded 0.0.1");
+}
