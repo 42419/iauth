@@ -1,0 +1,8 @@
+Package: local.termsprobe
+Name: termsprobe
+Version: 0.0.1
+Architecture: iphoneos-arm
+Description: Temporary command line probe for iCloud terms classes.
+Maintainer: yunfei
+Author: yunfei
+Section: Utilities
