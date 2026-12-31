@@ -113,5 +113,5 @@ static void showTerms(void) {
 %ctor {
     dlopen("/System/Library/PrivateFrameworks/AppleAccountUI.framework/AppleAccountUI", RTLD_NOW);
     %init;
-    note(@"loaded 0.0.1");
+    note(@"loaded 0.0.2");
 }
