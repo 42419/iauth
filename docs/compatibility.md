@@ -18,6 +18,7 @@ This document explains the technical mechanisms `dev.idroid.ext.appleauth` uses 
     - Skips `BRAccountNotificationPlugin` in `accountsd` (iDroid PR #4767 resolved `bird`'s `currentPersona` mismatch, but `bird` still aborts in `fileproviderd`/`libfssync` on `cannotSetACL`).
   - **Sign-In latency & background storms**: Eliminates the 180-second APNs registration stall during Settings Sign-In (`IDSSignInController` `waitUntilRegistered = NO`, `signInTimeout <= 5s`) and guards against background `ShouldForce` renewal bursts in `accountsd` (`fmflocatord` is disabled upstream by iDroid PR #4768).
   - **Repeated reprovision orders**: when GSA keeps answering "provision again", the first order gets a new identity, the next five are answered after 1, 2, 4, 8 and 16 s with the same identity, and the seventh with an error, so the request ends instead of looping. Orders more than 60 s apart are separate runs.
+  - **`ICLOUD_UNSUPPORTED_DEVICE` alert**: iOS shows iCloud's refusal as this bare code. In `Preferences` and Setup, `UIViewController.presentViewController:animated:completion:` rewrites any alert that contains it to say what usually helps (sign in once at icloud.com and accept the terms) and adds a button to the troubleshooting guide, which also runs the original button's handler so the sign-in flow ends. The texts are in the iAuth app's `Localizable.strings`.
   - **MobileActivation**: Reports local activation state in `mobileactivationd` (`DeviceType`, `MobileActivationDaemon`).
 
 ## 2. On-Device Absinthe / NAC (`idroid-nacd`)

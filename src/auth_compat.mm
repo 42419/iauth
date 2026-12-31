@@ -11,6 +11,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
+#import <UIKit/UIKit.h>  // Types only: UIKit isn't linked, as most of these processes have no UI.
 #include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
@@ -2931,6 +2932,44 @@ static id ask_for_configurator_sign_in(id response) {
   NSMutableDictionary* copy = [(NSDictionary*)response mutableCopy];
   copy[@"dialog"] = pointer;
   return copy;
+}
+
+// iCloud's refusal reaches the user as an alert that says only "ICLOUD_UNSUPPORTED_DEVICE". Say what
+// usually helps instead, and link to the guide. The code stays in the text, for searches and reports.
+static void explain_unsupported_device(UIAlertController* alert) {
+  NSString* const code = @"ICLOUD_UNSUPPORTED_DEVICE";
+  if (![alert.title containsString:code] && ![alert.message containsString:code]) return;
+  bool chinese = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
+  NSString* title = @"iCloud Refused This Device";
+  NSString* body = @"This often happens when an Apple Account has never used iCloud. In a browser, sign in at icloud.com (icloud.com.cn for accounts from mainland China) and accept the iCloud terms, then sign in here again.";
+  alert.title = iauth_app_text(title) ?: (chinese ? @"iCloud 拒绝了此设备" : title);
+  alert.message = [NSString stringWithFormat:@"%@\n\n%@", iauth_app_text(body)
+      ?: (chinese ? @"这通常是因为该 Apple 账户从未使用过 iCloud。请先在浏览器中登录 icloud.com（中国大陆账户请使用 icloud.com.cn）并同意 iCloud 条款，然后回到这里重新登录。" : body), code];
+
+  // The sign-in waits for the alert's own button, so the added one has to do that button's work too.
+  UIAlertAction* dismiss = alert.actions.count == 1 ? alert.actions.firstObject : nil;
+  SEL handlerSel = sel_registerName("handler");
+  bool linked = [dismiss respondsToSelector:handlerSel];
+  if (linked) {
+    NSString* guide = @"View Instructions";
+    NSURL* url = [NSURL URLWithString:chinese ? @"https://iauth.cc/zh/troubleshooting/#unsupported-device"
+                                              : @"https://iauth.cc/troubleshooting/#unsupported-device"];
+    [alert addAction:[objc_getClass("UIAlertAction")
+        actionWithTitle:iauth_app_text(guide) ?: (chinese ? @"查看使用说明" : guide)
+                  style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction*) {
+      void (^original)(UIAlertAction*) = ((id (*)(id, SEL))objc_msgSend)(dismiss, handlerSel);
+      if (original) original(dismiss);
+      [[objc_getClass("UIApplication") sharedApplication] openURL:url options:@{} completionHandler:nil];
+    }]];
+  }
+  logf("explained ICLOUD_UNSUPPORTED_DEVICE alert (guide button=%d)", linked ? 1 : 0);
+}
+
+static void (*orig_present_vc)(id, SEL, id, BOOL, id) = nullptr;
+static void hook_present_vc(id self, SEL _cmd, id presented, BOOL animated, id completion) {
+  if ([presented isKindOfClass:objc_getClass("UIAlertController")]) explain_unsupported_device(presented);
+  orig_present_vc(self, _cmd, presented, animated, completion);
 }
 
 // True when Apple turned the password check away without judging the password: rate limit or outage.
@@ -6834,6 +6873,10 @@ void install_all_hooks() {
       added += hook_method("IDSSignInController", "signInUsername:withProvidedCredential:onService:waitUntilRegistered:completion:", false, (IMP)hook_ids_signin_cred, (IMP*)&orig_ids_signin_cred);
       added += hook_method("IDSSignInController", "signInUsername:onService:waitUntilRegistered:withCompletion:", false, (IMP)hook_ids_signin_user, (IMP*)&orig_ids_signin_user);
       added += hook_method("AIDAServiceOwnersManager", "signInService:withContext:completion:", false, (IMP)hook_aida_signin_svc, (IMP*)&orig_aida_signin_svc);
+    }
+    // Only once: other tweaks hook this method too, and hooking it again on top of theirs would loop.
+    if (!orig_present_vc && (g_is_preferences || strcmp(g_proc, "Setup") == 0 || strcmp(g_proc, "PurpleBuddy") == 0)) {
+      added += hook_method("UIViewController", "presentViewController:animated:completion:", false, (IMP)hook_present_vc, (IMP*)&orig_present_vc);
     }
     if (g_wants_icloud_align) {
       added += hook_method("AARequest", "urlRequest", false, (IMP)hook_aa_base_req_url_req, (IMP*)&orig_aa_base_req_url_req);
