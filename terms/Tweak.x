@@ -25,6 +25,7 @@ static NSDictionary *gHeaders;
 static AAUIGenericTermsRemoteUI *gTerms;
 static id gDelegate;
 static UIViewController *gPresenter;
+static NSString *gLastError;
 
 static void note(NSString *line) {
     FILE *f = fopen(jbroot("/tmp/aaterms.log"), "a");
@@ -100,6 +101,18 @@ static void closeTerms(void) {
     gTerms = nil;
 }
 
+// Says plainly that sign-in failed, unless an alert is already on screen.
+static void showFailure(NSInteger status) {
+    UIViewController *top = topController();
+    if (!top || [top isKindOfClass:UIAlertController.class]) return;
+    NSString *code = gLastError ?: [NSString stringWithFormat:@"HTTP %ld", (long)status];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"iCloud 登录失败"
+        message:[NSString stringWithFormat:@"iCloud 没有登录成功。\n\n%@", code] preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    note([NSString stringWithFormat:@"showing failure alert %@", code]);
+    [top presentViewController:alert animated:YES completion:nil];
+}
+
 // Polls a task until it completes, then records the status and whether termsAccepted appears. No values.
 static void watch(NSURLSessionTask *task, NSString *label, int tries) {
     if (task.state != NSURLSessionTaskStateCompleted && tries > 0) {
@@ -119,6 +132,13 @@ static void watch(NSURLSessionTask *task, NSString *label, int tries) {
           label, (long)task.state, (long)response.statusCode, task.countOfBytesReceived, (long)task.error.code,
           [setCookie containsString:@"termsAccepted"], [sent containsString:@"termsAccepted"], stored]);
     if ([label isEqualToString:@"agree"]) closeTerms();
+    // Give the system time to show its own alert first. A pending-terms refusal opens the sheet instead.
+    NSInteger status = response.statusCode;
+    if ([label isEqualToString:@"login"] && status >= 400) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (!gTerms && ![gLastError isEqualToString:@"MOBILEME_TERMS_OF_SERVICE_UPDATE"]) showFailure(status);
+        });
+    }
 }
 
 %hook AAUIGenericTermsRemoteUI
@@ -178,6 +198,7 @@ static void watch(NSURLSessionTask *task, NSString *label, int tries) {
             }
             gHeaders = [headers copy];
         }
+        gLastError = nil;
         note([NSString stringWithFormat:@"saw sign-in request, credential=%d", auth != nil]);
     } else if (gTerms && request.URL.host) {
         note([NSString stringWithFormat:@"request %@%@ headers=%@", request.URL.host, request.URL.path,
@@ -198,7 +219,10 @@ static void watch(NSURLSessionTask *task, NSString *label, int tries) {
 + (id)propertyListWithData:(NSData *)data options:(NSPropertyListReadOptions)options format:(NSPropertyListFormat *)format error:(NSError **)error {
     id plist = %orig;
     if ([plist isKindOfClass:NSDictionary.class] && plist[@"ErrorID"] && plist[@"localizedError"])
-        note([NSString stringWithFormat:@"server error %@", plist[@"ErrorID"]]);
+        {
+        gLastError = [plist[@"ErrorID"] description];
+        note([NSString stringWithFormat:@"server error %@", gLastError]);
+    }
     if ([plist isKindOfClass:NSDictionary.class] &&
         [plist[@"ErrorID"] isEqual:@"MOBILEME_TERMS_OF_SERVICE_UPDATE"]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ showTerms(); });
@@ -210,5 +234,5 @@ static void watch(NSURLSessionTask *task, NSString *label, int tries) {
 %ctor {
     dlopen("/System/Library/PrivateFrameworks/AppleAccountUI.framework/AppleAccountUI", RTLD_NOW);
     %init;
-    note(@"loaded 0.0.5");
+    note(@"loaded 0.0.6");
 }

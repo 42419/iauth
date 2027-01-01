@@ -1,7 +1,7 @@
 Package: local.aaterms
 Name: AATerms
 Depends: mobilesubstrate
-Version: 0.0.5
+Version: 0.0.6
 Architecture: iphoneos-arm
 Description: Temporary, shows the pending iCloud terms sheet.
 Maintainer: yunfei
