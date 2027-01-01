@@ -26,6 +26,7 @@ static AAUIGenericTermsRemoteUI *gTerms;
 static id gDelegate;
 static UIViewController *gPresenter;
 static NSString *gLastError;
+static NSString *gTermsCookie; // "termsAccepted=…" from a successful agree; memory only
 
 static void note(NSString *line) {
     FILE *f = fopen(jbroot("/tmp/aaterms.log"), "a");
@@ -113,6 +114,35 @@ static void showFailure(NSInteger status) {
     [top presentViewController:alert animated:YES completion:nil];
 }
 
+// Keeps the cookie Apple issued for the agreement the person just made.
+static void keepTermsCookie(NSHTTPURLResponse *response) {
+    if (response.statusCode != 200) return;
+    for (NSHTTPCookie *cookie in [NSHTTPCookie cookiesWithResponseHeaderFields:response.allHeaderFields forURL:response.URL]) {
+        if (![cookie.name isEqualToString:@"termsAccepted"]) continue;
+        gTermsCookie = [NSString stringWithFormat:@"%@=%@", cookie.name, cookie.value];
+        note(@"kept terms cookie");
+    }
+}
+
+// The sign-in request that follows the agreement carries that cookie explicitly.
+static NSURLRequest *withTermsCookie(NSURLRequest *request) {
+    if (!gTermsCookie || ![request.URL.host hasSuffix:@"icloud.com"] ||
+        ![request.URL.path hasSuffix:@"/setup/signin/v2/login"]) return request;
+    NSMutableArray *parts = [NSMutableArray array];
+    NSString *existing = [request valueForHTTPHeaderField:@"Cookie"];
+    if (existing.length) [parts addObject:existing];
+    for (NSHTTPCookie *cookie in [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:request.URL]) {
+        if (![cookie.name isEqualToString:@"termsAccepted"])
+            [parts addObject:[NSString stringWithFormat:@"%@=%@", cookie.name, cookie.value]];
+    }
+    [parts addObject:gTermsCookie];
+    NSMutableURLRequest *copy = [request mutableCopy];
+    copy.HTTPShouldHandleCookies = NO;
+    [copy setValue:[parts componentsJoinedByString:@"; "] forHTTPHeaderField:@"Cookie"];
+    note(@"added terms cookie to sign-in request");
+    return copy;
+}
+
 // Polls a task until it completes, then records the status and whether termsAccepted appears. No values.
 static void watch(NSURLSessionTask *task, NSString *label, int tries) {
     if (task.state != NSURLSessionTaskStateCompleted && tries > 0) {
@@ -131,7 +161,10 @@ static void watch(NSURLSessionTask *task, NSString *label, int tries) {
     note([NSString stringWithFormat:@"%@ done state=%ld status=%ld bytes=%lld error=%ld setsTermsCookie=%d sentTermsCookie=%d storedTermsCookie=%d",
           label, (long)task.state, (long)response.statusCode, task.countOfBytesReceived, (long)task.error.code,
           [setCookie containsString:@"termsAccepted"], [sent containsString:@"termsAccepted"], stored]);
-    if ([label isEqualToString:@"agree"]) closeTerms();
+    if ([label isEqualToString:@"agree"]) {
+        keepTermsCookie(response);
+        closeTerms();
+    }
     // Give the system time to show its own alert first. A pending-terms refusal opens the sheet instead.
     NSInteger status = response.statusCode;
     if ([label isEqualToString:@"login"] && status >= 400) {
@@ -215,6 +248,15 @@ static void watch(NSURLSessionTask *task, NSString *label, int tries) {
 }
 %end
 
+%hook __NSURLSessionLocal
+- (id)dataTaskWithRequest:(NSURLRequest *)request {
+    return %orig(withTermsCookie(request));
+}
+- (id)dataTaskWithRequest:(NSURLRequest *)request completionHandler:(id)completion {
+    return %orig(withTermsCookie(request), completion);
+}
+%end
+
 %hook NSPropertyListSerialization
 + (id)propertyListWithData:(NSData *)data options:(NSPropertyListReadOptions)options format:(NSPropertyListFormat *)format error:(NSError **)error {
     id plist = %orig;
@@ -234,5 +276,5 @@ static void watch(NSURLSessionTask *task, NSString *label, int tries) {
 %ctor {
     dlopen("/System/Library/PrivateFrameworks/AppleAccountUI.framework/AppleAccountUI", RTLD_NOW);
     %init;
-    note(@"loaded 0.0.6");
+    note(@"loaded 0.0.7");
 }
