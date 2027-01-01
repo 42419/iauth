@@ -1108,7 +1108,7 @@ static NSData* hook_ak_public_aps_token(id self, SEL _cmd) {
   }
   id q_obj = object_getIvar(self, q_ivar);
   if (!q_obj) return orig_ak_public_aps_token ? orig_ak_public_aps_token(self, _cmd) : nil;
-  dispatch_queue_t q = (__bridge dispatch_queue_t)q_obj;
+  dispatch_queue_t q = (dispatch_queue_t)q_obj;
   __block bool has_conn = false;
   __block bool has_tok = false;
   SEL pub_sel = sel_registerName("publicToken");
@@ -1628,6 +1628,7 @@ static void (*orig_ak_srl_sign_req)(id, SEL, NSMutableURLRequest*) = nullptr;
 static void hook_ak_srl_sign_req(id self, SEL _cmd, NSMutableURLRequest* req) {
   align_webview_request(req);
   if (orig_ak_srl_sign_req) orig_ak_srl_sign_req(self, _cmd, req);
+  align_webview_request(req);
 }
 
 // Verified iOS 27 ABI: completionHandler is void (^)(BOOL success, NSError *error)
@@ -1636,7 +1637,11 @@ static void hook_ak_srl_sign_req_comp(id self, SEL _cmd, NSMutableURLRequest* re
                                       void (^completion)(BOOL, NSError*)) {
   align_webview_request(req);
   if (orig_ak_srl_sign_req_comp) {
-    orig_ak_srl_sign_req_comp(self, _cmd, req, completion);
+    void (^cb)(BOOL, NSError*) = completion ? [completion copy] : nil;
+    orig_ak_srl_sign_req_comp(self, _cmd, req, ^(BOOL ok, NSError* err) {
+      if (ok) align_webview_request(req);
+      if (cb) cb(ok, err);
+    });
   } else {
     if (completion) completion(YES, nil);
   }
@@ -1646,6 +1651,7 @@ static void (*orig_ak_srl_sign_common)(id, SEL, NSMutableURLRequest*) = nullptr;
 static void hook_ak_srl_sign_common(id self, SEL _cmd, NSMutableURLRequest* req) {
   align_webview_request(req);
   if (orig_ak_srl_sign_common) orig_ak_srl_sign_common(self, _cmd, req);
+  align_webview_request(req);
 }
 
 static void (*orig_rui_load_req)(id, SEL, NSMutableURLRequest*) = nullptr;
@@ -3504,7 +3510,7 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
               }
               id answer = origDecoded;
               if (isIncompat && configurator_needs_sign_in()) {
-                configurator_erase_stale_session();
+                if (sessionMissing) configurator_erase_stale_session();
                 logf("Configurator session missing or stale: pointing the dialog to the iAuth app");
                 answer = ask_for_configurator_sign_in(origDecoded);
               }
@@ -5686,11 +5692,18 @@ static NSDictionary* fp_extract_mis_info_from_macho(NSString* execPath, NSString
 }
 
 static id (*orig_mi_validate_sig)(id, SEL, NSURL*, NSDictionary*, NSError* __autoreleasing*) = nullptr;
+static BOOL (*orig_mi_validate_itunes_metadata)(id, SEL, NSError* __autoreleasing*) = nullptr;
 // App Store downloads obtained through the iOS-catalog acquisition path can carry an
 // iTunesMetadata option whose bundleVersion reflects a different storefront/version.
-// The metadata is cosmetic; skip only this version comparison so MIInstaller accepts
+// The metadata is cosmetic; ignore validation failure here so MIInstaller accepts
 // the decrypted IPA.
-static BOOL hook_mi_validate_itunes_metadata(id self, SEL _cmd, NSError** errorOut) {
+static BOOL hook_mi_validate_itunes_metadata(id self, SEL _cmd, NSError* __autoreleasing* errorOut) {
+  NSError* origErr = nil;
+  if (orig_mi_validate_itunes_metadata && orig_mi_validate_itunes_metadata(self, _cmd, &origErr)) {
+    return YES;
+  }
+  logf("installd ignoring iTunesMetadata mismatch domain=%s code=%ld",
+       origErr.domain.UTF8String ?: "none", static_cast<long>(origErr.code));
   if (errorOut) *errorOut = nil;
   return YES;
 }
@@ -7152,10 +7165,12 @@ void install_all_hooks() {
     added += hook_method("MICodeSigningVerifier", "_validateSignatureAndCopyInfoForURL:withOptions:error:",
                          true, (IMP)hook_mi_validate_sig, (IMP*)&orig_mi_validate_sig);
     bool itunes_meta_hooked = hook_method("MIInstallableBundle", "_validateITunesMetadataOptionWithError:",
-                                          false, (IMP)hook_mi_validate_itunes_metadata, nullptr);
+                                          false, (IMP)hook_mi_validate_itunes_metadata,
+                                          (IMP*)&orig_mi_validate_itunes_metadata);
     if (!itunes_meta_hooked) {
       itunes_meta_hooked = hook_method("MIInstaller", "_validateITunesMetadataOptionWithError:",
-                                       false, (IMP)hook_mi_validate_itunes_metadata, nullptr);
+                                       false, (IMP)hook_mi_validate_itunes_metadata,
+                                       (IMP*)&orig_mi_validate_itunes_metadata);
     }
     added += itunes_meta_hooked ? 1 : 0;
   }

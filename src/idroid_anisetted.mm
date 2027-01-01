@@ -1567,15 +1567,22 @@ class AuthState {
         }
       }
 
-      bool isAuthFail = (failCode == "1008" || failCode == "2034" || failCode == "2042" ||
-                         failCode == "5002" || failMsg == "Your password has changed.");
-      if (isAuthFail) {
+      auto is_auth_failure = [](const std::string& code, const std::string& msg) -> bool {
+        return code == "1008" || code == "2034" || code == "2042" ||
+               code == "5002" || msg == "HTTP 401" || msg == "Your password has changed.";
+      };
+      auto record_auth_failure = [&](const std::string& code, const std::string& msg) {
+        const std::string& reason = !code.empty() ? code : msg;
         anyAuthErr = true;
-        lastErr = "auth failed (" + failCode + ")";
+        lastErr = "auth failed (" + reason + ")";
         if (cred.is_saved) {
-          logf("CFG    saved Configurator token rejected (%s); clearing", failCode.c_str());
+          logf("CFG    saved Configurator token rejected (%s); clearing", reason.c_str());
           erase_configurator_session(cred.token);
         }
+      };
+
+      if (is_auth_failure(failCode, failMsg)) {
+        record_auth_failure(failCode, failMsg);
         continue;
       }
 
@@ -1601,6 +1608,10 @@ class AuthState {
         }
         logf("CFG    volumeStore miss cred=%s item=%llu fail=%s msg=\"%s\"",
              cred.tag, static_cast<unsigned long long>(itemId), vFail.c_str(), vMsg.c_str());
+        if (is_auth_failure(vFail, vMsg)) {
+          record_auth_failure(vFail, vMsg);
+          continue;
+        }
       }
 
       // Step 4: fallback DownloadDispatch /r/redownload
@@ -1621,6 +1632,10 @@ class AuthState {
         }
         logf("CFG    redownload miss cred=%s item=%llu fail=%s msg=\"%s\"",
              cred.tag, static_cast<unsigned long long>(itemId), rFail.c_str(), rMsg.c_str());
+        if (is_auth_failure(rFail, rMsg)) {
+          record_auth_failure(rFail, rMsg);
+          continue;
+        }
       }
 
       if (!failMsg.empty()) lastErr = failMsg;
