@@ -24,6 +24,7 @@ static NSString *gAuth;
 static NSDictionary *gHeaders;
 static AAUIGenericTermsRemoteUI *gTerms;
 static id gDelegate;
+static UIViewController *gPresenter;
 
 static void note(NSString *line) {
     FILE *f = fopen(jbroot("/tmp/aaterms.log"), "a");
@@ -82,11 +83,42 @@ static void showTerms(void) {
         [ui setDelegate:gDelegate];
         [ui setAdditionalHeaders:gHeaders];
         gTerms = ui;
+        gPresenter = top;
         note([NSString stringWithFormat:@"presenting terms from %@", NSStringFromClass(top.class)]);
         [ui presentFromViewController:top modal:YES];
     } @catch (NSException *e) {
         note([NSString stringWithFormat:@"exception %@: %@", e.name, e.reason]);
     }
+}
+
+static void closeTerms(void) {
+    if (gPresenter.presentedViewController) {
+        note([NSString stringWithFormat:@"closing %@", NSStringFromClass(gPresenter.presentedViewController.class)]);
+        [gPresenter dismissViewControllerAnimated:YES completion:nil];
+    }
+    gPresenter = nil;
+    gTerms = nil;
+}
+
+// Polls a task until it completes, then records the status and whether termsAccepted appears. No values.
+static void watch(NSURLSessionTask *task, NSString *label, int tries) {
+    if (task.state != NSURLSessionTaskStateCompleted && tries > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), dispatch_get_main_queue(), ^{
+            watch(task, label, tries - 1);
+        });
+        return;
+    }
+    NSHTTPURLResponse *response = (NSHTTPURLResponse *)task.response;
+    if (![response isKindOfClass:NSHTTPURLResponse.class]) response = nil;
+    NSString *setCookie = response.allHeaderFields[@"Set-Cookie"];
+    NSString *sent = [task.currentRequest valueForHTTPHeaderField:@"Cookie"];
+    BOOL stored = NO;
+    for (NSHTTPCookie *cookie in [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:task.currentRequest.URL])
+        if ([cookie.name isEqualToString:@"termsAccepted"]) stored = YES;
+    note([NSString stringWithFormat:@"%@ done state=%ld status=%ld bytes=%lld error=%ld setsTermsCookie=%d sentTermsCookie=%d storedTermsCookie=%d",
+          label, (long)task.state, (long)response.statusCode, task.countOfBytesReceived, (long)task.error.code,
+          [setCookie containsString:@"termsAccepted"], [sent containsString:@"termsAccepted"], stored]);
+    if ([label isEqualToString:@"agree"]) closeTerms();
 }
 
 %hook AAUIGenericTermsRemoteUI
@@ -152,12 +184,21 @@ static void showTerms(void) {
               [request.allHTTPHeaderFields.allKeys componentsJoinedByString:@","]]);
     }
     %orig;
+    NSString *path = request.URL.path;
+    NSString *label = [path hasSuffix:@"/iosbuddy/ui/agree"] ? @"agree"
+        : [path hasSuffix:@"/setup/signin/v2/login"] ? @"login" : nil;
+    if (label) {
+        NSURLSessionTask *task = (NSURLSessionTask *)self;
+        dispatch_async(dispatch_get_main_queue(), ^{ watch(task, label, 120); });
+    }
 }
 %end
 
 %hook NSPropertyListSerialization
 + (id)propertyListWithData:(NSData *)data options:(NSPropertyListReadOptions)options format:(NSPropertyListFormat *)format error:(NSError **)error {
     id plist = %orig;
+    if ([plist isKindOfClass:NSDictionary.class] && plist[@"ErrorID"] && plist[@"localizedError"])
+        note([NSString stringWithFormat:@"server error %@", plist[@"ErrorID"]]);
     if ([plist isKindOfClass:NSDictionary.class] &&
         [plist[@"ErrorID"] isEqual:@"MOBILEME_TERMS_OF_SERVICE_UPDATE"]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ showTerms(); });
@@ -169,5 +210,5 @@ static void showTerms(void) {
 %ctor {
     dlopen("/System/Library/PrivateFrameworks/AppleAccountUI.framework/AppleAccountUI", RTLD_NOW);
     %init;
-    note(@"loaded 0.0.4");
+    note(@"loaded 0.0.5");
 }
